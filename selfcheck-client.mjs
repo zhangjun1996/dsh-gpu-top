@@ -1,0 +1,865 @@
+/**
+ * dsh-gpu-top 客户端半自检（离线，不装依赖）。
+ *
+ * 跑法：node selfcheck-client.mjs
+ * 步骤：语法 → 用假 window.__ModuleLoader__ 执行 bundle → 契约断言 → 假 ctx 注册断言
+ *       → 渲染断言 → 纯函数断言。任何一项 FAIL 就以退出码 1 结束。
+ *
+ * React 只从真实安装里解析（首选 /home/zhangjun/.dsh/profiles/web/node_modules）。
+ * 解析不到时：真正的 renderToStaticMarkup 项标 SKIP，绝不伪造成 PASS；
+ * 另有一组 MINI 项用脚本自带的极简渲染器跑结构断言，输出里明确标注是 MINI，
+ * 它验证的是组件树本身（组件是我方代码），不是 React 的行为。
+ */
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const clientPath = path.join(here, "lib", "client.js");
+const REACT_SEARCH_PATHS = [
+  "/home/zhangjun/.dsh/profiles/web/node_modules",
+  here,
+  path.join(here, "node_modules"),
+  "/home/zhangjun/.nvm/versions/node/v24.22.1/lib/node_modules/@deepseek-ai/dsh/node_modules"
+];
+
+let passCount = 0;
+let failCount = 0;
+let skipCount = 0;
+const SKIP = Symbol("skip");
+
+/** 记录一项断言的结果。 */
+function item(name, fn) {
+  try {
+    const result = fn();
+    if (result === SKIP) {
+      skipCount++;
+      console.log("SKIP  " + name);
+      return;
+    }
+    if (result === true) {
+      passCount++;
+      console.log("PASS  " + name);
+      return;
+    }
+    failCount++;
+    console.log("FAIL  " + name + (typeof result === "string" ? " — " + result : ""));
+  } catch (error) {
+    failCount++;
+    console.log("FAIL  " + name + " — " + (error && error.message ? error.message : String(error)));
+  }
+}
+
+/** 断言辅助：不成立就抛，交给 item 记成 FAIL。 */
+function assert(condition, message) {
+  if (!condition) throw new Error(message || "断言不成立");
+}
+
+function assertEqual(actual, expected, message) {
+  if (actual !== expected) {
+    throw new Error((message || "值不符") + "：期望 " + JSON.stringify(expected) + "，实际 " + JSON.stringify(actual));
+  }
+}
+
+function includes(haystack, needle, message) {
+  if (!String(haystack).includes(needle)) throw new Error((message || "输出缺少") + " " + JSON.stringify(needle));
+}
+
+function countOf(haystack, needle) {
+  return String(haystack).split(needle).length - 1;
+}
+
+// ---------------------------------------------------------------- 1. 语法
+
+console.log("== 1. 语法 ==");
+item("node --check lib/client.js", () => {
+  const run = spawnSync(process.execPath, ["--check", clientPath], { encoding: "utf8" });
+  assert(run.status === 0, "node --check 失败：" + String(run.stderr || run.stdout).trim());
+  return true;
+});
+
+// ---------------------------------------------------------------- 环境替身
+
+const fakeDocument = {
+  baseURI: "https://example.com/proxy/3080/",
+  styles: [],
+  createElement(tag) {
+    const self = {
+      tag,
+      attrs: {},
+      textContent: "",
+      setAttribute(key, value) {
+        self.attrs[key] = value;
+      },
+      remove() {
+        self.removed = true;
+        fakeDocument.styles = fakeDocument.styles.filter((s) => s !== self);
+      }
+    };
+    return self;
+  },
+  querySelector() {
+    return null;
+  },
+  get head() {
+    return {
+      appendChild(el) {
+        fakeDocument.styles.push(el);
+      }
+    };
+  }
+};
+
+const fakeLocalStorage = {
+  map: new Map(),
+  getItem(key) {
+    return fakeLocalStorage.map.has(key) ? fakeLocalStorage.map.get(key) : null;
+  },
+  setItem(key, value) {
+    fakeLocalStorage.map.set(key, String(value));
+  },
+  removeItem(key) {
+    fakeLocalStorage.map.delete(key);
+  }
+};
+
+// ---------------------------------------------------------------- 2. 加载 bundle
+
+console.log("== 2. bundle 装载 ==");
+
+const localRequire = createRequire(path.join(here, "selfcheck-client.mjs"));
+let reactImpl = null;
+let reactSource = "";
+let reactDomServer = null;
+let reactDomSource = "";
+for (const dir of REACT_SEARCH_PATHS) {
+  if (!reactImpl) {
+    try {
+      const resolved = localRequire.resolve("react", { paths: [dir] });
+      reactImpl = localRequire(resolved);
+      reactSource = resolved;
+    } catch (error) {
+      /* 这个路径没有 react，换下一个 */
+    }
+  }
+  try {
+    const resolved = localRequire.resolve("react-dom/server", { paths: [dir] });
+    reactDomServer = localRequire(resolved);
+    reactDomSource = resolved;
+  } catch (error) {
+    /* 没有 react-dom/server */
+  }
+}
+
+/** 极简 createElement + hooks 替身：只在真实 react 缺失时注入，让注册断言可跑。 */
+function makeMiniReact() {
+  const noop = () => {};
+  return {
+    createElement(type, config, ...children) {
+      const props = {};
+      if (config) {
+        for (const key of Object.keys(config)) {
+          if (key !== "key" && key !== "ref") props[key] = config[key];
+        }
+      }
+      const kids = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== true);
+      if (kids.length) props.children = props.children == null ? kids : [].concat(props.children, kids);
+      return { $$mini: true, type, props, key: config && config.key != null ? config.key : null };
+    },
+    useState(init) {
+      return [typeof init === "function" ? init() : init, noop];
+    },
+    useRef(init) {
+      return { current: init === undefined ? null : init };
+    },
+    useMemo(fn) {
+      return fn();
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    useEffect: noop,
+    useLayoutEffect: noop
+  };
+}
+
+const usingMiniReact = reactImpl == null;
+const injectedReact = usingMiniReact ? makeMiniReact() : reactImpl;
+console.log(
+  "  react: " +
+    (usingMiniReact
+      ? "未安装 → 注入 MINI 替身（只用于注册断言与 MINI 渲染项）"
+      : "真实实现 " + reactSource)
+);
+console.log("  react-dom/server: " + (reactDomServer ? "真实实现 " + reactDomSource : "未安装（渲染项将标 SKIP）"));
+
+let loaded = null;
+const requiredNames = [];
+item("执行 bundle 并拿到 factory", () => {
+  const src = readFileSync(clientPath, "utf8");
+  const windowShim = {
+    __ModuleLoader__: {
+      load(def) {
+        loaded = def;
+      }
+    }
+  };
+  // 以参数注入 window / document / localStorage / fetch，保持与主 realm 同一世界。
+  const run = new Function("window", "document", "localStorage", "fetch", src);
+  run(windowShim, fakeDocument, fakeLocalStorage, () => Promise.reject(new Error("自检不发请求")));
+  assert(loaded != null, "没有调用 window.__ModuleLoader__.load");
+  assertEqual(loaded.id, "dsh-gpu-top", "load 的 id");
+  assertEqual(typeof loaded.factory, "function", "factory 类型");
+  return true;
+});
+
+let exportsObj = null;
+item("factory(require) 产出 exports", () => {
+  assert(loaded != null, "bundle 未装载");
+  exportsObj = loaded.factory((name) => {
+    requiredNames.push(name);
+    if (name === "react") return injectedReact;
+    throw new Error("不该 require 别的模块：" + name);
+  });
+  assert(exportsObj && typeof exportsObj === "object", "exports 不是对象");
+  return true;
+});
+
+item("只 require(\"react\")", () => {
+  const bad = requiredNames.filter((n) => n !== "react");
+  assert(bad.length === 0, "多 require 了 " + bad.join(", "));
+  return true;
+});
+
+// ---------------------------------------------------------------- 3. 导出契约
+
+console.log("== 3. 导出契约 ==");
+item("exports.name === \"dsh-gpu-top\"", () => {
+  assert(exportsObj != null, "exports 缺失");
+  assertEqual(exportsObj.name, "dsh-gpu-top");
+  return true;
+});
+item("exports.inject 含 slots / sidebarRightTabs / locale", () => {
+  const inject = exportsObj && exportsObj.inject;
+  assert(Array.isArray(inject), "inject 不是数组");
+  for (const want of ["slots", "sidebarRightTabs", "locale"]) includes(JSON.stringify(inject), '"' + want + '"', "inject 缺 " + want);
+  return true;
+});
+item("exports.apply 是函数", () => {
+  assertEqual(typeof exportsObj.apply, "function");
+  return true;
+});
+item("exports.__internals 齐备（仅供自检）", () => {
+  const internals = exportsObj.__internals;
+  assert(internals && typeof internals === "object", "缺 __internals");
+  for (const key of ["GpuPanel", "GpuTabBody", "shouldPoll", "routeUrl", "tone", "fmtGb", "fmtW", "fmtPct", "mergePrefs", "zh", "en"]) {
+    assert(internals[key] != null, "缺 __internals." + key);
+  }
+  return true;
+});
+
+// ---------------------------------------------------------------- 4. 假 ctx 注册
+
+console.log("== 4. 页签注册（假 ctx） ==");
+
+function makeFakeCtx(activeLocale) {
+  const effects = [];
+  const listeners = {};
+  const types = [];
+  const slotRegs = [];
+  const ctx = {
+    effect(fn, label) {
+      const disposer = fn();
+      effects.push({ label, disposer });
+      return () => {
+        if (typeof disposer === "function") disposer();
+      };
+    },
+    slots: {
+      inject(name, cb) {
+        const reg = cb();
+        slotRegs.push({ name, reg });
+        return () => {};
+      },
+      register(definition, component) {
+        return { definition, component };
+      }
+    },
+    sidebarRightTabs: {
+      register(def) {
+        types.push(def);
+        return () => {};
+      }
+    },
+    locale: {
+      getSnapshot: () => ({ active: activeLocale, locales: [{ id: activeLocale, label: activeLocale }], revision: 1 })
+    },
+    on(event, listener) {
+      (listeners[event] = listeners[event] || []).push(listener);
+      return () => {
+        listeners[event] = (listeners[event] || []).filter((fn) => fn !== listener);
+      };
+    }
+  };
+  return { ctx, effects, listeners, types, slotRegs };
+}
+
+const fake = makeFakeCtx("zh-CN");
+let applyReturn;
+item("apply(假 ctx) 返回 undefined（否则 cordis 判 Invalid effect）", () => {
+  assert(exportsObj && typeof exportsObj.apply === "function", "apply 缺失");
+  applyReturn = exportsObj.apply(fake.ctx);
+  assertEqual(applyReturn, undefined, "apply 返回值");
+  return true;
+});
+item("注册了页签样式 <style data-plugin>", () => {
+  assert(fakeDocument.styles.length >= 1, "没有注入 style");
+  const tag = fakeDocument.styles[0];
+  assertEqual(tag.attrs["data-plugin"], "dsh-gpu-top", "data-plugin");
+  includes(tag.textContent, ".dsh-gpu-top", "样式内容");
+  includes(tag.textContent, "--dsw-alias", "样式没用主题变量");
+  return true;
+});
+item("页签定义：id / kind / priority / keepMounted", () => {
+  assert(fake.types.length === 1, "register 调用次数 " + fake.types.length);
+  const def = fake.types[0];
+  assertEqual(def.id, "dsh-gpu-top", "id");
+  assertEqual(def.kind, "gpu-top", "kind");
+  assertEqual(def.priority, "extension", "priority");
+  assertEqual(def.keepMounted, true, "keepMounted");
+  assertEqual(typeof def.title, "function", "title 应为 thunk");
+  assertEqual(def.title(), "GPU 监控", "中文 locale 下的 title");
+  return true;
+});
+item("guide[0]：order 40 / title 非空 / icon 是函数", () => {
+  const def = fake.types[0];
+  assert(Array.isArray(def.guide) && def.guide.length === 1, "guide 结构");
+  const entry = def.guide[0];
+  assertEqual(entry.order, 40, "guide order");
+  assertEqual(typeof entry.title, "function", "guide title 应为 thunk");
+  const text = entry.title();
+  assert(typeof text === "string" && text.length > 0, "guide title 返回空");
+  assert(typeof entry.description === "function" && entry.description().length > 0, "guide description");
+  assertEqual(typeof entry.icon, "function", "icon");
+  return true;
+});
+item("slot 注册：name 与 key 都对，key === 页签 id", () => {
+  assert(fake.slotRegs.length === 1, "slots.inject 调用次数 " + fake.slotRegs.length);
+  assertEqual(fake.slotRegs[0].name, "sidebar.right.pane.tab", "slot 名");
+  const reg = fake.slotRegs[0].reg;
+  assert(reg && reg.definition, "register 没有回传定义");
+  assertEqual(reg.definition.name, "sidebar.right.pane.tab", "definition.name");
+  assertEqual(reg.definition.key, "dsh-gpu-top", "definition.key");
+  assertEqual(typeof reg.component, "function", "页签组件");
+  assertEqual(typeof reg.definition.inject, "function", "definition.inject");
+  return true;
+});
+item("没有注册 sidebar.right.pane.tab.title", () => {
+  const bad = fake.slotRegs.filter((r) => r.name === "sidebar.right.pane.tab.title");
+  assertEqual(bad.length, 0, "不该注册 title 座位");
+  return true;
+});
+item("订阅 locale/change，且析构后不再回调", () => {
+  const subs = fake.listeners["locale/change"] || [];
+  assert(subs.length >= 1, "没有订阅 locale/change");
+  // 语言切换后注册定义里的 title 应变成英文（thunk 每次重读，不需要重注册）
+  const def = fake.types[0];
+  fake.ctx.locale.getSnapshot = () => ({ active: "en-US", locales: [], revision: 2 });
+  for (const fn of subs) fn({ active: "en-US" });
+  assertEqual(def.title(), "GPU Monitor", "切到英文后的 title");
+  for (const e of fake.effects) {
+    if (typeof e.disposer === "function") e.disposer();
+  }
+  assertEqual((fake.listeners["locale/change"] || []).length, 0, "effect 析构没断订阅");
+  return true;
+});
+item("effect 析构移除 style 标签", () => {
+  assert(fakeDocument.styles.length === 0, "style 未被移除，剩余 " + fakeDocument.styles.length);
+  return true;
+});
+item("effect 标签齐全（type / body / locale / stylesheet）", () => {
+  const labels = fake.effects.map((e) => e.label).join(",");
+  for (const want of [": type", ": body", ": locale", ": stylesheet"]) includes(labels, want, "缺 effect 标签 " + want);
+  return true;
+});
+
+// ---------------------------------------------------------------- 5. 渲染断言
+
+console.log("== 5. 渲染 ==");
+
+const internals = exportsObj.__internals;
+const zhT = internals.zh;
+const enT = internals.en;
+const makeT = (lang) => (key, params) => {
+  const dict = lang === "en" ? enT : zhT;
+  let text = dict[key] != null ? dict[key] : enT[key] != null ? enT[key] : key;
+  if (params) text = String(text).replace(/\{(\w+)\}/g, (m, name) => (params[name] == null ? m : String(params[name])));
+  return text;
+};
+
+const LONG_NAME = "distributed-training-worker-supercalifragilistic";
+
+const snapshot = {
+  ok: true,
+  backend: "nvidia-smi",
+  driver: "580.126.09",
+  cuda: "13.0",
+  ts: 1700000000000,
+  gpus: [
+    {
+      index: 0,
+      name: "NVIDIA GeForce RTX 4090",
+      uuid: "GPU-0000",
+      utilPct: 8,
+      memUtilPct: 3,
+      memUsedMiB: 16835,
+      memFreeMiB: 7247,
+      memTotalMiB: 24564,
+      tempC: 58,
+      memTempC: null,
+      powerW: 158.97,
+      powerLimitW: 450,
+      fanPct: 50,
+      clockSm: 2745,
+      clockMaxSm: 3105,
+      pstate: "P2",
+      processes: [
+        {
+          pid: 4158389,
+          user: "zhangjun",
+          name: "python",
+          cmdline: "/home/zhangjun/.venv/bin/python experiments/train.py --run a",
+          rssMiB: 3904,
+          uptimeS: 3192,
+          memMiB: 16801
+        }
+      ]
+    },
+    {
+      index: 1,
+      name: "NVIDIA GeForce RTX 4090",
+      uuid: "GPU-0001",
+      utilPct: 97,
+      memUtilPct: 88,
+      memUsedMiB: 22000,
+      memFreeMiB: 2564,
+      memTotalMiB: 24564,
+      tempC: 88,
+      memTempC: 91,
+      powerW: 421.5,
+      powerLimitW: 450,
+      fanPct: null,
+      clockSm: 1200,
+      clockMaxSm: 3105,
+      pstate: "P0",
+      processes: [
+        { pid: 111, user: "root", name: LONG_NAME, cmdline: "/opt/bin/" + LONG_NAME + " --config x", rssMiB: 1000, uptimeS: 60, memMiB: 9000 },
+        { pid: 222, user: null, name: "torchrun", cmdline: null, rssMiB: 500, uptimeS: 7325, memMiB: 13000 }
+      ]
+    },
+    {
+      index: 2,
+      name: "NVIDIA GeForce RTX 4090",
+      uuid: "GPU-0002",
+      utilPct: 0,
+      memUtilPct: 0,
+      memUsedMiB: 0,
+      memFreeMiB: 24564,
+      memTotalMiB: 24564,
+      tempC: 31,
+      memTempC: null,
+      powerW: 12.4,
+      powerLimitW: 450,
+      fanPct: 0,
+      clockSm: 210,
+      clockMaxSm: 3105,
+      pstate: "P8",
+      processes: []
+    },
+    {
+      index: 3,
+      name: "NVIDIA GeForce RTX 4090",
+      uuid: "GPU-0003",
+      utilPct: null,
+      memUtilPct: null,
+      memUsedMiB: null,
+      memFreeMiB: null,
+      memTotalMiB: 24564,
+      tempC: null,
+      memTempC: null,
+      powerW: null,
+      powerLimitW: null,
+      fanPct: null,
+      clockSm: null,
+      clockMaxSm: null,
+      pstate: null,
+      processes: []
+    }
+  ],
+  config: { pollMs: 1000, showProcesses: true, allowKill: true, maxProcesses: 30 }
+};
+
+const failedSnapshot = { ok: false, backend: "nvidia-smi", reason: "nvidia-smi: command not found", ts: 1700000001000 };
+
+/** 自带极简渲染器：只跑组件树（组件是我方代码），不用 React。 */
+function miniRender(node) {
+  if (node == null || node === false || node === true) return "";
+  if (Array.isArray(node)) return node.map(miniRender).join("");
+  if (typeof node === "string" || typeof node === "number") return escapeHtml(String(node));
+  if (!node.$$mini) return "";
+  const props = node.props || {};
+  if (typeof node.type === "function") return miniRender(node.type(props));
+  const attrs = [];
+  for (const key of Object.keys(props)) {
+    const value = props[key];
+    if (key === "children" || value == null || value === false || typeof value === "function") continue;
+    if (key === "className") {
+      attrs.push('class="' + escapeHtml(String(value)) + '"');
+      continue;
+    }
+    if (key === "style") {
+      attrs.push('style="' + escapeHtml(Object.keys(value).map((k) => k + ":" + value[k]).join(";")) + '"');
+      continue;
+    }
+    if (typeof value === "boolean") {
+      if (value) attrs.push(key);
+      continue;
+    }
+    attrs.push(key + '="' + escapeHtml(String(value)) + '"');
+  }
+  const open = "<" + node.type + (attrs.length ? " " + attrs.join(" ") : "");
+  const voids = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
+  if (voids.indexOf(node.type) >= 0) return open + ">";
+  return open + ">" + miniRender(props.children) + "</" + node.type + ">";
+}
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+const panelProps = {
+  snapshot,
+  prefs: { pollMs: 1000, paused: false, sort: "index", showProcesses: true },
+  history: { "#0": { util: [1, 2, 3], mem: [50, 51], temp: [50, 55], power: [100, 120] } },
+  t: makeT("zh"),
+  onKillRequest: () => {},
+  killState: {}
+};
+
+/** 从静态标记里抠出所有 button（属性顺序不敏感），返回 { attrs, text } 列表。 */
+function buttonsOf(markup) {
+  const out = [];
+  const re = /<button\b([^>]*)>([\s\S]*?)<\/button>/g;
+  let match;
+  while ((match = re.exec(String(markup)))) {
+    out.push({ attrs: match[1], text: match[2].replace(/<[^>]*>/g, "") });
+  }
+  return out;
+}
+
+/** 结束按钮（class 含 -btn-kill）的个数。 */
+function killButtons(markup) {
+  return buttonsOf(markup).filter((b) => b.attrs.includes("-btn-kill"));
+}
+
+/** 一组渲染断言：real=真实 React 的 renderToStaticMarkup，mini=自带渲染器。 */
+function renderAssertions(render, label) {
+  const t = makeT("zh");
+  const markup = render(internals.GpuPanel, panelProps);
+  assert(typeof markup === "string" && markup.length > 0, label + "：渲染结果为空");
+  assertEqual(countOf(markup, 'class="dsh-gpu-top-card"'), 4, label + "：卡块数量");
+  assertEqual(countOf(markup, 'class="dsh-gpu-top-cardname"'), 4, label + "：卡名个数");
+  includes(markup, "RTX 4090", label + "：卡名");
+  for (const pid of [4158389, 111, 222]) includes(markup, ">" + pid + "<", label + "：进程 PID " + pid);
+  includes(markup, internals.fmtGb(16801), label + "：进程显存 GB");
+  includes(markup, internals.fmtGb(9000), label + "：进程显存 GB");
+  includes(markup, "16.44 / 23.99 GB", label + "：卡的 used/total 显存（GB）");
+  includes(markup, "—", label + "：null 兜底破折号");
+  includes(markup, "风扇 —", label + "：fanPct:null 显示为 —");
+  // 正反两面都要验：allowKill:true 时 3 个进程应有 3 个结束按钮，文案取字典
+  const kills = killButtons(markup);
+  assertEqual(kills.length, 3, label + "：allowKill:true 时结束按钮个数");
+  assert(kills.every((b) => b.text === t("kill")), label + "：结束按钮文案不是 " + JSON.stringify(t("kill")));
+  assert(buttonsOf(markup).length >= 3, label + "：渲染树里没有任何 button");
+  // 表头与列名
+  for (const col of [t("colPid"), t("colUser"), t("colMem"), t("colName"), t("colUptime"), t("colKill")]) {
+    includes(markup, col, label + "：表头 " + col);
+  }
+  // 进程按显存降序：13000 MiB 的行应排在 9000 MiB 之前
+  assert(markup.indexOf(">222<") < markup.indexOf(">111<"), label + "：进程未按显存降序");
+  // 进程名：优先宿主 name；超长截断，完整 cmdline 放进 title
+  includes(markup, ">python<", label + "：进程名");
+  includes(markup, ">torchrun<", label + "：cmdline 为 null 时仍显示 name");
+  includes(markup, "experiments/train.py", label + "：title 里没有完整 cmdline");
+  includes(markup, LONG_NAME.slice(0, 31) + "…", label + "：超长进程名未截断");
+
+  const failure = render(internals.GpuPanel, { ...panelProps, snapshot: failedSnapshot });
+  includes(failure, failedSnapshot.reason, label + "：ok:false 未显示 reason");
+  includes(failure, t("failed", { reason: "" }).split("{")[0], label + "：ok:false 缺失败提示");
+  assert(countOf(failure, 'class="dsh-gpu-top-card"') === 0, label + "：失败态仍渲染了卡块");
+
+  const loading = render(internals.GpuPanel, { ...panelProps, snapshot: null });
+  includes(loading, t("loading"), label + "：空态文案");
+
+  // maxProcesses 折叠 + allowKill:false 不渲染结束按钮
+  const trimmed = {
+    ...snapshot,
+    gpus: [snapshot.gpus[1]],
+    config: { pollMs: 1000, showProcesses: true, allowKill: false, maxProcesses: 1 }
+  };
+  const cut = render(internals.GpuPanel, { ...panelProps, snapshot: trimmed });
+  includes(cut, t("more", { n: 1 }), label + "：超出 maxProcesses 未折叠");
+  // 反面对照：allowKill:false 必须一个结束按钮都没有（class 含 -btn-kill）
+  assertEqual(killButtons(cut).length, 0, label + "：allowKill:false 仍渲染了结束按钮");
+  return markup;
+}
+
+let realMarkup = null;
+item("renderToStaticMarkup(GpuPanel) 全量断言（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  realMarkup = renderAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+  return true;
+});
+item("MINI 渲染 GpuPanel 结构断言（自带渲染器，非 React）", () => {
+  const markup = renderAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI");
+  return usingMiniReact ? true : SKIP;
+});
+item("MINI 渲染 GpuTabBody 控制条（自带渲染器）", () => {
+  const info = {
+    tab: { id: "t1", kind: "gpu-top", visible: false, signal: new AbortController().signal, actions: {}, navigation: { address: "", params: undefined, revision: 0 } },
+    panel: { id: "p1", isFloating: false },
+    sidebar: { expanded: true, fullscreen: false }
+  };
+  const markup = miniRender(
+    injectedReact.createElement(internals.GpuTabBody, {
+      useTabInfo: () => info,
+      ctx: { locale: { getSnapshot: () => ({ active: "zh-CN" }) }, on: () => () => {} }
+    })
+  );
+  const t = makeT("zh");
+  includes(markup, t("title"), "MINI 控制条：标题");
+  includes(markup, t("pause"), "MINI 控制条：暂停按钮");
+  includes(markup, t("driver"), "MINI 控制条：驱动信息");
+  assertEqual(countOf(markup, "<select"), 2, "MINI 控制条：两个下拉");
+  assert(markup.includes("value=\"500\"") && markup.includes("value=\"10000\""), "MINI 控制条：刷新间隔选项");
+  return usingMiniReact ? true : SKIP;
+});
+item("样式只用 --dsw-*/--ds-* 变量且都带静态兜底色", () => {
+  const src = readFileSync(clientPath, "utf8");
+  const varRe = /var\((--[a-z0-9-]+)(,|\))/g;
+  let match;
+  let total = 0;
+  let missingFallback = 0;
+  const seen = new Set();
+  while ((match = varRe.exec(src))) {
+    total++;
+    assert(/^--(dsw|ds)-/.test(match[1]), "用了非主题变量 " + match[1]);
+    seen.add(match[1]);
+    if (match[2] !== ",") missingFallback++;
+  }
+  assert(total >= 20, "主题变量用得太多/太少：" + total);
+  assertEqual(missingFallback, 0, "有 var() 缺兜底色");
+  for (const token of ["--dsw-alias-label-primary", "--dsw-alias-bg-overlay", "--dsw-alias-border-l2", "--dsw-alias-brand-primary", "--ds-font-family-code"]) {
+    assert(seen.has(token), "没用主题变量 " + token);
+  }
+  return true;
+});
+/**
+ * 二次确认条断言：confirming 那一行原地变成「确定结束 …？ [结束] [强制] [取消]」，
+ * 其余行仍是普通结束按钮；失败结果文案留在自己那一行里。
+ */
+function confirmAssertions(render, label) {
+  const t = makeT("zh");
+  const markup = render(internals.ProcessTable, {
+    processes: snapshot.gpus[1].processes,
+    limit: 30,
+    t,
+    killState: { 222: { phase: "failed", reason: "Operation not permitted" } },
+    allowKill: true,
+    confirmPid: 111,
+    onRequest: () => {},
+    onAsk: () => {},
+    onCancel: () => {}
+  });
+  const btns = buttonsOf(markup);
+  const texts = btns.map((b) => b.text);
+  // 确认行 3 个按钮 + 未确认行 1 个按钮
+  assertEqual(btns.length, 4, label + "：确认态按钮总数（期望 3 + 1）");
+  for (const want of [t("kill"), t("killForce"), t("cancel")]) {
+    assert(texts.indexOf(want) >= 0, label + "：确认条缺按钮 " + JSON.stringify(want));
+  }
+  includes(markup, "111", label + "：确认条没带 pid");
+  // 强制/结束两个按钮都带 -btn-kill；取消不带
+  assertEqual(killButtons(markup).length, 3, label + "：确认态里 -btn-kill 个数（期望 2 + 1）");
+  // 已发出的结果文案留在自己那一行
+  includes(markup, "Operation not permitted", label + "：kill 失败原因没显示");
+  includes(markup, t("killFailed", { reason: "" }).split("{")[0], label + "：kill 失败前缀缺失");
+  return true;
+}
+
+item("确认条断言（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return confirmAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("确认条断言（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? confirmAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
+// -------------------------------------------------- props 位误用静态扫描
+
+/**
+ * 扫 h(标签, props位, ...children)：props 位必须是对象字面量或 null。
+ * 传了元素会让 createElement 把子节点当 props 展开，按钮这类内容直接消失。
+ */
+function scanPropsSlot(src) {
+  const hits = [];
+  let i = 0;
+  while ((i = src.indexOf("h(", i)) >= 0) {
+    if (i > 0 && /[A-Za-z0-9_$.]/.test(src[i - 1])) {
+      i += 2;
+      continue;
+    }
+    let j = i + 2;
+    let depth = 1;
+    let brace = 0;
+    const args = [""];
+    while (j < src.length && depth > 0) {
+      const c = src[j];
+      if (c === "(") {
+        depth++;
+        if (depth > 1) args[args.length - 1] += c;
+      } else if (c === ")") {
+        depth--;
+        if (depth > 0) args[args.length - 1] += c;
+      } else if (c === "," && depth === 1 && brace === 0) {
+        args.push("");
+      } else {
+        if (c === "{" || c === "[") brace++;
+        else if (c === "}" || c === "]") brace--;
+        args[args.length - 1] += c;
+      }
+      j++;
+    }
+    const slot = (args[1] || "").trim();
+    if (!(slot.startsWith("{") || slot === "null")) {
+      hits.push({
+        line: src.slice(0, i).split("\n").length,
+        tag: (args[0] || "").trim().slice(0, 30),
+        slot: slot.replace(/\s+/g, " ").slice(0, 60)
+      });
+    }
+    i = j;
+  }
+  return hits;
+}
+
+item("props 位扫描：先自测扫描器能抓到这类 bug", () => {
+  const bad = 'function R(){ return h("td", cond ? h("button", { className: "x" }, "y") : null, h("span", null, "z")); }';
+  const hits = scanPropsSlot(bad);
+  assert(hits.length === 1, "扫描器自测失败：抓到 " + hits.length + " 处，应为 1 处");
+  const good = 'function R(){ return h("td", null, cond ? h("button", { className: "x" }, "y") : null, h("span", null, "z")); }';
+  assertEqual(scanPropsSlot(good).length, 0, "扫描器把正确写法误报了");
+  return true;
+});
+item("props 位扫描：lib/client.js 全部调用合规", () => {
+  const hits = scanPropsSlot(readFileSync(clientPath, "utf8"));
+  assert(
+    hits.length === 0,
+    "可疑 " + hits.length + " 处：" + hits.map((hit) => "L" + hit.line + "(" + hit.tag + " -> props位=" + hit.slot + ")").join("; ")
+  );
+  return true;
+});
+
+item("真实 React 缺失时按 SKIP 记录（不伪造 PASS）", () => {
+  if (reactImpl && reactDomServer) return SKIP;
+  console.log("      ↳ 说明：本机没有安装 react / react-dom，上面 REAL 渲染项已标 SKIP；MINI 项验证组件树结构。");
+  return true;
+});
+
+// ---------------------------------------------------------------- 6. 纯函数
+
+console.log("== 6. 纯函数 ==");
+item("shouldPoll 三组合", () => {
+  assertEqual(internals.shouldPoll({ visible: true, paused: false }), true, "visible+未暂停");
+  assertEqual(internals.shouldPoll({ visible: false, paused: false }), false, "不可见");
+  assertEqual(internals.shouldPoll({ visible: true, paused: true }), false, "已暂停");
+  assertEqual(internals.shouldPoll({ visible: false, paused: true }), false, "不可见+暂停");
+  assertEqual(internals.shouldPoll(undefined), false, "缺参数");
+  return true;
+});
+item("tone 上色阈值", () => {
+  assertEqual(internals.tone("temp", 90), "hot", "温度 90");
+  assertEqual(internals.tone("temp", 80), "hot", "温度 80");
+  assertEqual(internals.tone("temp", 79), "warm", "温度 79");
+  assertEqual(internals.tone("temp", 64), "ok", "温度 64");
+  assertEqual(internals.tone("mem", 95), "hot", "显存 95");
+  assertEqual(internals.tone("mem", 80), "warm", "显存 80");
+  assertEqual(internals.tone("mem", 20), "ok", "显存 20");
+  assertEqual(internals.tone("util", 90), "hot", "利用率 90");
+  assertEqual(internals.tone("util", 70), "warm", "利用率 70");
+  assertEqual(internals.tone("util", 8), "ok", "利用率 8");
+  assertEqual(internals.tone("temp", null), "na", "温度 null");
+  assertEqual(internals.tone("power", undefined), "na", "功耗 undefined");
+  return true;
+});
+item("toneVar：hot=红 / warm=黄 / ok=绿", () => {
+  const toneVar = internals.toneVar;
+  assert(typeof toneVar === "function", "缺 toneVar");
+  includes(toneVar(internals.tone("temp", 90)), "--dsw-alias-state-error-primary", "hot 不是红");
+  includes(toneVar(internals.tone("temp", 75)), "--dsw-static-amber-400", "warm 不是黄");
+  includes(toneVar(internals.tone("temp", 40)), "--dsw-static-green-400", "ok 不是绿");
+  return true;
+});
+item("mergePrefs 吃垃圾数据回落默认", () => {
+  const def = { pollMs: 1000, paused: false, sort: "index", showProcesses: true };
+  for (const junk of [null, undefined, "nonsense", 42, [], {}, { pollMs: "fast", paused: "yes", sort: "pid", showProcesses: 1 }]) {
+    assertEqual(JSON.stringify(internals.mergePrefs(junk)), JSON.stringify(def), "mergePrefs(" + JSON.stringify(junk) + ")");
+  }
+  const mixed = internals.mergePrefs({ pollMs: 5000, sort: "mem", paused: true, showProcesses: false, extra: "x" });
+  assertEqual(JSON.stringify(mixed), JSON.stringify({ pollMs: 5000, paused: true, sort: "mem", showProcesses: false }), "合法值未合并");
+  assertEqual(internals.mergePrefs({ pollMs: 1 }).pollMs, 1000, "过小 pollMs 未回落");
+  return true;
+});
+item("routeUrl 走 document.baseURI（反代前缀不 404）", () => {
+  assertEqual(internals.routeUrl("dsh-gpu-top/snapshot"), "https://example.com/proxy/3080/dsh-gpu-top/snapshot", "snapshot");
+  assertEqual(internals.routeUrl("dsh-gpu-top/kill"), "https://example.com/proxy/3080/dsh-gpu-top/kill", "kill");
+  assertEqual(internals.routeUrl("/dsh-gpu-top/snapshot"), "https://example.com/proxy/3080/dsh-gpu-top/snapshot", "开头斜杠应被去掉");
+  assert(!internals.routeUrl("dsh-gpu-top/snapshot").startsWith("https://example.com/dsh-gpu-top"), "被钉到 origin root");
+  return true;
+});
+item("格式化：fmtGb / fmtW / fmtPct", () => {
+  assertEqual(internals.fmtGb(null), "—", "fmtGb(null)");
+  assertEqual(internals.fmtGb(16801), "16.41 GB", "fmtGb(16801)");
+  assertEqual(internals.fmtW(null), "—", "fmtW(null)");
+  assertEqual(internals.fmtW(158.97), "159 W", "fmtW(158.97)");
+  assertEqual(internals.fmtW(12.34), "12.3 W", "fmtW(12.34)");
+  assertEqual(internals.fmtPct(null), "—", "fmtPct(null)");
+  assertEqual(internals.fmtPct(8.4), "8%", "fmtPct(8.4)");
+  return true;
+});
+item("中英字典 key 对齐", () => {
+  const zhKeys = Object.keys(zhT).sort().join(",");
+  const enKeys = Object.keys(enT).sort().join(",");
+  assertEqual(zhKeys, enKeys, "中英 key 不一致");
+  assert(Object.keys(zhT).length >= 30, "字典 key 太少：" + Object.keys(zhT).length);
+  return true;
+});
+item("英文 locale 下 GpuPanel 走英文文案", () => {
+  const markup = miniRender(injectedReact.createElement(internals.GpuPanel, { ...panelProps, t: makeT("en") }));
+  includes(markup, enT.colKill, "英文表头");
+  includes(markup, enT.kill, "英文结束按钮");
+  return true;
+});
+
+// ---------------------------------------------------------------- 汇总
+
+console.log("== 汇总 ==");
+console.log("PASS " + passCount + "  SKIP " + skipCount + "  FAIL " + failCount);
+if (failCount > 0) {
+  console.log("有 " + failCount + " 项失败");
+  process.exit(1);
+}
+console.log("全部通过（除上面明确标注的 SKIP）");

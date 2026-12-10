@@ -1,0 +1,120 @@
+# dsh-gpu-top — DSH 侧边栏里的 GPU 监控页签（nvitop 风格）
+
+装好后，DSH 网页右侧边栏的首页会多一张「GPU 监控」卡片，点开是一张实时刷新的面板：
+每张显卡的利用率、显存、温度、功耗、风扇，加上「谁在占显存」的进程列表。
+
+数据只来自 `nvidia-smi`（外加 `ps` 补进程用户与完整命令行），不需要装额外依赖，
+也不需要 nvitop。没有 NVIDIA 驱动或找不到 `nvidia-smi` 时，面板会显示原因，不会报错弹窗。
+
+## 面板里有什么
+
+- 顶部：状态点（绿/黄/红/灰）、暂停/继续、刷新间隔（0.5s/1s/2s/5s/10s）、
+  排序（卡号 / 显存 / 利用率）、进程表开关、驱动与 CUDA 版本、最后采样时间。
+- 每张卡一块：利用率、显存 used/total、温度、功耗四行仪表，每行带 nvitop 式迷你历史曲线
+  （保留最近 60 个点）。取不到的字段（比如某些卡的风扇、显存温度）显示 `—`。
+- 进程表：PID、用户、显存占用、进程名（悬停看完整命令行）、运行时长，按显存降序，
+  默认最多 30 行。
+- 「结束」按钮：点一下先在原地弹确认条，选「结束」（SIGTERM）或「强制」（SIGKILL）才会发信号；
+  只能结束当前用户有权结束的进程，杀不掉会写清原因（例如进程属 root）。
+
+页签被切走或面板收起时自动停止刷新；多个会话同时打开也只共享一份采集（宿主侧 700ms 缓存）。
+
+## 挂载方式（二选一）
+
+### A. 手工挂载（本机现在用的方式，不跑 pnpm）
+
+```
+bash /home/zhangjun/Documents/deepseek-harness/default-workspace/install-gpu-top.sh apply
+bash /home/zhangjun/Documents/deepseek-harness/default-workspace/install-gpu-top.sh --check
+bash /home/zhangjun/Documents/deepseek-harness/default-workspace/install-gpu-top.sh --rollback
+```
+
+它只做两件事：把包目录拷到 profile 的 `node_modules/dsh-gpu-top`，再在 profile 自己的
+`cordis.patch.yml` 末尾加一段插件行（有标记注释，删除时按标记整段去掉，改前留 `.bak-gpu-top-*` 备份）。
+宿主的 `dsh-hmr` 会监听那个补丁文件并热加载新插件行，浏览器刷新即可拿到客户端半
+（装机版 PWA 需要完全退出再打开）。
+
+之所以默认走这条路：`dsh plugin add` / 插件开关会触发 profile 的依赖对齐（pnpm），
+有实测记录会把别处手工改过的插件文件覆盖回注册表版本。
+另外注意：将来在这个 profile 里跑 pnpm 装别的东西，有把这个手工拷进去的目录清掉的可能，
+重跑一次 `apply` 就恢复。
+
+### B. 正式安装（走 npm/bundle 栈）
+
+把包发布或指向本地路径后加进 profile 的 bundles；本包 `package.json` 里已声明
+`dsh.bundle.patch: ./cordis.patch.yml`，启动时由它插入插件行。
+**A 和 B 只能用一种**，两边同时插入同一个 id 会冲突。
+
+## 改了代码之后怎么生效
+
+- **补丁行变了**（加/删这一行）：`dsh-hmr` 会热加载整行，不用重启 dsh-web。实测加行后几秒内
+  `GET /dsh-gpu-top/snapshot` 就返回 200。
+- **包里的 `lib/index.js` 变了**：进程里已经 import 过的模块不会自动换，只同步文件是不够的
+  （实测：拷好新文件后 curl 仍是旧行为）。让这一行重新实例化即可 —— 在插件管理里把 `dsh-gpu-top`
+  关掉再打开（命令行等价：`plugin_manager` 对 `include:dsh-gpu-top` 先 `enabled=false` 再 `true`）。
+  实测这样切换后新代码立刻生效（来源闸门从「放行 200」变成「未登录 401」），**不需要**
+  `systemctl --user restart dsh-web.service`（那会打断正在跑的会话）。
+- **`lib/client.js` 变了**：浏览器要刷新；装成 PWA 的窗口要完全退出再打开。
+
+## 可选配置
+
+写在 profile 的 `cordis.patch.yml` 里（`id` 定向补丁会替换整个 config，想保留的字段要全部重述一遍）：
+
+```yaml
+- id: dsh-gpu-top
+  config:
+    pollMs: 1000        # 客户端默认刷新间隔（下限 400）
+    showProcesses: true # 是否采集并显示进程
+    maxProcesses: 30    # 每张卡最多列多少个进程
+    allowKill: false    # 关掉「结束」按钮（默认允许）
+    nvidiaSmiPath: nvidia-smi
+    smiTimeoutMs: 4000
+```
+
+面板上的选择（刷新间隔、暂停、排序、进程表开关）记在浏览器 `localStorage` 的
+`dsh-gpu-top:prefs` 里，与上面的配置互不干扰。
+
+## 路由
+
+- `GET /dsh-gpu-top/snapshot` — 一份快照（宿主侧缓存 700ms，失败时返回 `ok:false` + 原因，5 分钟后重探）
+- `POST /dsh-gpu-top/kill` — `{pid, signal:"term"|"kill"}`；只有出现在最近一次快照进程列表里的 pid 才会被接受
+
+### 访问控制（重要）
+
+两条路由开头都过 DSH 自带的来源闸门 `ctx.connection.requestRejection(req)`（与 `dsh-better-sidebar`
+的 `/sidebar/api/*` 同一套）：它做 Host/Origin 校验 + 浏览器登录校验，不通过就是 401/403。
+**这一点不是可选的**：这台机器的 caddy 把公网 `:3080` 整段反代到 dsh web，
+若不加闸门，任何人都能在未登录的情况下读到 GPU 拓扑与进程名/pid/命令行，
+并对本机用户的 GPU 进程发 SIGTERM。浏览器里普通 `fetch` 会自动带上 dsh 的登录 cookie，
+所以侧边栏页签照常工作；命令行 `curl` 会拿到 401（这是预期的）。
+
+因此自检里用假 `connection` 覆盖两种情形：放行（功能全绿）与拒绝（401，且一次都没走到 `process.kill`）。
+
+杀进程另有第二道闸门：pid 必须出现在最近一次快照的 GPU 进程列表里；
+`allowKill: false` 可整条关掉。
+
+### 快照字段（宿主半 ↔ 客户端半的硬契约，改一边必须同步另一边）
+
+顶层：`ok` / `backend` / `driver` / `cuda` / `ts` / `gpus[]` / `config{pollMs,showProcesses,allowKill,maxProcesses}`；
+失败时：`ok:false` + `reason` + `ts`（HTTP 仍是 200）。
+
+`gpus[]` 每张卡：`index` `name` `uuid` `utilPct` `memUtilPct` `memUsedMiB` `memFreeMiB` `memTotalMiB`
+`tempC` `memTempC` `powerW` `powerLimitW` `fanPct` `clockSm` `clockMaxSm` `pstate` `processes[]`。
+
+`processes[]` 每个进程：`pid` `user` `name`（basename）`cmdline`（截到 400 字符）`rssMiB` `uptimeS` `memMiB`。
+
+驱动报 `N/A` / `[N/A]` 的字段一律给 `null`，客户端显示 `—`；不会出现 `NaN` 或 `undefined`。
+
+## 自检
+
+```
+cd /home/zhangjun/Documents/deepseek-harness/default-workspace/dsh-gpu-top
+node selfcheck.mjs          # 宿主半：真跑 nvidia-smi，验缓存/有界出口/杀进程闸门
+node selfcheck-client.mjs   # 客户端半：验注册参数、静态渲染、纯函数与 URL 前缀
+```
+
+## 已知边界
+
+- 只支持 NVIDIA（走 `nvidia-smi`）。
+- 同一个进程占多张卡时，会在每张卡下各列一行（与 `nvidia-smi` 一致）。
+- 「结束」只发信号，不做进程组批量杀。

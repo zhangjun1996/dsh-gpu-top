@@ -1,0 +1,47 @@
+{
+  "name": "dsh-gpu-top",
+  "version": "0.1.0",
+  "description": "DSH 侧边栏里的 GPU 监控页签（nvitop 风格）：实时利用率、显存、温度、功耗、风扇与占显存的进程列表（nvidia-smi）。 · An nvitop-style GPU monitor tab in the DSH sidebar: live utilization, VRAM, temperature, power, fan and the processes holding VRAM (nvidia-smi).",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "gpu",
+    "nvidia",
+    "nvidia-smi",
+    "nvitop",
+    "monitor",
+    "sidebar"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

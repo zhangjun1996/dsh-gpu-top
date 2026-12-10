@@ -1,0 +1,122 @@
+# dsh-gpu-top — an nvitop-style GPU monitor tab in the DSH sidebar
+
+Once installed, the DSH web UI's right sidebar grows a **GPU** card on its start page.
+Opening it shows a live panel: per-GPU utilization, VRAM, temperature, power and fan,
+plus the processes currently holding VRAM.
+
+Data comes straight from `nvidia-smi` (with `ps` for the process owner and full command
+line). No extra dependencies, and `nvitop` itself is not needed. When no NVIDIA driver or
+no `nvidia-smi` is present, the panel explains why instead of erroring.
+
+## What the panel shows
+
+- Header: status dot, pause/resume, refresh interval (0.5s/1s/2s/5s/10s), sort order
+  (index / VRAM / utilization), process-table toggle, driver + CUDA version, last sample time.
+- One card per GPU: utilization, VRAM used/total, temperature and power rows, each with an
+  nvitop-style sparkline (last 60 samples). Fields the driver reports as `[N/A]` render as `—`.
+- Process table: PID, user, VRAM, process name (hover for the full command line), runtime,
+  sorted by VRAM, capped at 30 rows per GPU by default.
+- **Kill** button: clicking turns the row into an inline confirmation first
+  (SIGTERM or SIGKILL). Only processes the current user may signal can be killed;
+  anything else reports the reason (for example an EUID mismatch on a root-owned process).
+
+Polling stops while the tab is not in the foreground, and several sessions share one
+collection (700 ms host-side cache with single-flight).
+
+## Install (pick exactly one)
+
+**A — manual mount, no pnpm** (what this machine uses):
+
+```
+bash <workspace>/install-gpu-top.sh apply
+bash <workspace>/install-gpu-top.sh --check
+bash <workspace>/install-gpu-top.sh --rollback
+```
+
+It copies the package into the profile's `node_modules/dsh-gpu-top` and appends a marked
+plugin row to the profile's own `cordis.patch.yml` (backup kept alongside). The host's
+`dsh-hmr` watches that file and hot-loads the new row; a browser refresh picks up the
+client half (a PWA install must be fully quit and reopened).
+
+**B — the official bundle path**: publish the package (or point at it with a `file:` spec)
+and add it to the profile's bundle stack; `dsh.bundle.patch` inserts the row at boot.
+A and B must not both be used — the same id would be inserted twice.
+
+pnpm-based installs re-align the profile's dependencies, which has previously overwritten
+hand-patched plugin files in this profile; that is why route A is the default here.
+
+## How code changes take effect
+
+- **The patch row changed** (added/removed): `dsh-hmr` hot-loads the row; no dsh-web restart needed.
+- **`lib/index.js` changed**: the module is already imported in the running process, so syncing the
+  file is not enough. Re-instantiate the row — toggle `dsh-gpu-top` off and on in the plugin manager
+  (equivalently `plugin_manager set_plugin include:dsh-gpu-top enabled=false`, then `true`). Verified:
+  after the toggle the new code is live (the auth gate went from allowing 200 to answering 401), and
+  `systemctl --user restart dsh-web.service` — which would kill running sessions — is not required.
+- **`lib/client.js` changed**: reload the browser tab; an installed PWA must be fully quit and reopened.
+
+## Options
+
+Set them on the plugin row in the profile's `cordis.patch.yml` (an id-targeted patch
+replaces the whole config, so restate every field you want to keep):
+
+```yaml
+- id: dsh-gpu-top
+  config:
+    pollMs: 1000
+    showProcesses: true
+    maxProcesses: 30
+    allowKill: false
+    nvidiaSmiPath: nvidia-smi
+    smiTimeoutMs: 4000
+```
+
+In-panel choices (interval, pause, sort, table toggle) persist in `localStorage`
+under `dsh-gpu-top:prefs`.
+
+## Routes
+
+- `GET /dsh-gpu-top/snapshot` — one snapshot (700 ms cache; failures return `ok:false` + reason, re-probed after 5 minutes)
+- `POST /dsh-gpu-top/kill` — `{pid, signal:"term"|"kill"}`; a pid is accepted only if it appears in the latest snapshot's process list
+
+### Access control (important)
+
+Both routes first pass DSH's own gate, `ctx.connection.requestRejection(req)` — the same one
+`dsh-better-sidebar` uses for `/sidebar/api/*` — which applies Host/Origin checks plus browser
+session authentication and answers 401/403 otherwise. This is not optional: on this machine Caddy
+reverse-proxies the public `:3080` listener straight to dsh web, so without the gate anyone could
+read the GPU topology and process names/pids/command lines while logged out, and send SIGTERM to
+the local user's GPU processes. Ordinary in-page `fetch` carries dsh's session cookie, so the
+sidebar tab keeps working; a bare `curl` gets 401, which is expected.
+
+Killing additionally requires the pid to be present in the latest snapshot; `allowKill: false`
+disables the endpoint entirely.
+
+## Snapshot fields (hard contract between the two halves — change one side, change the other)
+
+Top level: `ok` / `backend` / `driver` / `cuda` / `ts` / `gpus[]` /
+`config{pollMs,showProcesses,allowKill,maxProcesses}`; on failure: `ok:false` + `reason` + `ts`
+(the HTTP status stays 200).
+
+Each entry in `gpus[]`: `index` `name` `uuid` `utilPct` `memUtilPct` `memUsedMiB` `memFreeMiB`
+`memTotalMiB` `tempC` `memTempC` `powerW` `powerLimitW` `fanPct` `clockSm` `clockMaxSm` `pstate`
+`processes[]`.
+
+Each entry in `processes[]`: `pid` `user` `name` (basename) `cmdline` (truncated to 400 chars)
+`rssMiB` `uptimeS` `memMiB`.
+
+Anything the driver reports as `N/A` / `[N/A]` becomes `null`, which the UI renders as `—`; the payload
+never contains `NaN` or `undefined`.
+
+## Self-checks
+
+```
+node selfcheck.mjs          # host half: real nvidia-smi, cache, bounded exit, kill guard
+node selfcheck-client.mjs   # client half: registration args, static render, pure helpers, URL prefix
+```
+
+## Known limits
+
+- NVIDIA only (via `nvidia-smi`).
+- A process holding VRAM on several GPUs is listed once per GPU, matching `nvidia-smi`.
+- Kill sends a signal to that single pid only; no process-group termination.
