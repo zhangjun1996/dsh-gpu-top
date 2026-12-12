@@ -12,6 +12,9 @@ no `nvidia-smi` is present, the panel explains why instead of erroring.
 
 - Header: status dot, pause/resume, refresh interval (0.5s/1s/2s/5s/10s), sort order
   (index / VRAM / utilization), process-table toggle, driver + CUDA version, last sample time.
+- System strip (above the cards, full width): one aggregate CPU bar (**not split per core**, with
+  core count and 1/5/15-minute load in the small print) and one memory bar (used/total, with
+  available RAM and swap in the small print). Both rows carry sparklines.
 - One card per GPU: utilization, VRAM used/total, temperature and power rows, each with an
   nvitop-style sparkline (last 60 samples). Fields the driver reports as `[N/A]` render as `—`.
 - Process table: PID, user, VRAM, process name (hover for the full command line), runtime,
@@ -94,9 +97,18 @@ disables the endpoint entirely.
 
 ## Snapshot fields (hard contract between the two halves — change one side, change the other)
 
-Top level: `ok` / `backend` / `driver` / `cuda` / `ts` / `gpus[]` /
+Top level: `ok` / `backend` / `driver` / `cuda` / `ts` / `system{}` / `gpus[]` /
 `config{pollMs,showProcesses,allowKill,maxProcesses}`; on failure: `ok:false` + `reason` + `ts`
 (the HTTP status stays 200).
+
+`system{}` describes the whole machine (not per core; read straight from `/proc`, no subprocess):
+`cpuPct` (0..100, from the delta between two consecutive `/proc/stat` samples) `cpuCores` `load1`
+`load5` `load15` `memTotalMiB` `memUsedMiB` (= total − available) `memAvailMiB` `swapTotalMiB`
+(0 when there is no swap) `swapUsedMiB`. If part of this block cannot be read those fields are `null`
+(`cpuCores` comes from `os.cpus()`, not `/proc`, so it keeps a value) and the GPU part still returns
+normally. **Failure payloads (`ok:false`) also carry `system`**, and the UI draws the system strip
+above the error note — so CPU and memory stay visible even if the driver is broken. Snapshots with no
+`system` key at all must still render.
 
 Each entry in `gpus[]`: `index` `name` `uuid` `utilPct` `memUtilPct` `memUsedMiB` `memFreeMiB`
 `memTotalMiB` `tempC` `memTempC` `powerW` `powerLimitW` `fanPct` `clockSm` `clockMaxSm` `pstate`

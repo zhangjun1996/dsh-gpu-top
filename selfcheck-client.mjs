@@ -314,12 +314,14 @@ item("apply(假 ctx) 返回 undefined（否则 cordis 判 Invalid effect）", ()
   assertEqual(applyReturn, undefined, "apply 返回值");
   return true;
 });
+let injectedCss = "";
 item("注册了页签样式 <style data-plugin>", () => {
   assert(fakeDocument.styles.length >= 1, "没有注入 style");
   const tag = fakeDocument.styles[0];
   assertEqual(tag.attrs["data-plugin"], "dsh-gpu-top", "data-plugin");
   includes(tag.textContent, ".dsh-gpu-top", "样式内容");
   includes(tag.textContent, "--dsw-alias", "样式没用主题变量");
+  injectedCss = tag.textContent;
   return true;
 });
 item("页签定义：id / kind / priority / keepMounted", () => {
@@ -665,6 +667,125 @@ item("样式只用 --dsw-*/--ds-* 变量且都带静态兜底色", () => {
   }
   return true;
 });
+// 系统区假数据（字段名照冻结契约）：16794/64306 MiB → 16.4 / 62.8 GB；可用 41.2 GB；交换 2.1 / 8 GB。
+const systemOk = {
+  cpuPct: 12.3,
+  cpuCores: 16,
+  load1: 1.2,
+  load5: 0.9,
+  load15: 0.8,
+  memTotalMiB: 64306,
+  memUsedMiB: 16794,
+  memAvailMiB: 42188,
+  swapTotalMiB: 8192,
+  swapUsedMiB: 2150
+};
+const systemAllNull = {
+  cpuPct: null,
+  cpuCores: 0,
+  load1: null,
+  load5: null,
+  load15: null,
+  memTotalMiB: null,
+  memUsedMiB: null,
+  memAvailMiB: null,
+  swapTotalMiB: null,
+  swapUsedMiB: null
+};
+const sysSnapshot = { ...snapshot, system: systemOk };
+const sysNullSnapshot = { ...snapshot, system: systemAllNull };
+const SYS_NS = "dsh-gpu-top";
+
+/** 取标记里系统区那一段（-sys 到 -cards 之间），用于「这一段里有没有 X」的断言。 */
+function sysSlice(markup) {
+  const start = String(markup).indexOf('class="' + SYS_NS + '-sys"');
+  if (start < 0) return null;
+  const end = String(markup).indexOf('class="' + SYS_NS + '-cards"', start);
+  return end > start ? String(markup).slice(start, end) : String(markup).slice(start);
+}
+
+/**
+ * 系统区断言：CPU 总条 + 内存条，正反两侧都验（有 system 必须出现、没有必须不出现）。
+ */
+function systemAssertions(render, label) {
+  const t = makeT("zh");
+  const withSys = render(internals.GpuPanel, { ...panelProps, snapshot: sysSnapshot });
+  const part = sysSlice(withSys);
+  assert(part != null, label + "：带 system 的快照没有渲染系统区（缺 -sys 容器）");
+  includes(part, ">CPU<", label + "：缺 CPU 行标签");
+  includes(part, ">" + t("sysMem") + "<", label + "：缺内存行标签");
+  includes(part, ">12.3%<", label + "：CPU 值不是一位小数百分比");
+  includes(part, "16.4 / 62.8 GB", label + "：内存 used/total 串不对");
+  includes(part, "16 核 · 负载 1.20 / 0.90 / 0.80", label + "：CPU 小字（核数 + 负载）不对");
+  includes(part, "可用 41.2 GB · 交换 2.1 / 8 GB", label + "：内存小字（可用 + 交换）不对");
+  // 系统区两行：2 条曲线 + 2 条进度条轨道（meterfill 一条轨道上有两个同名前缀，数轨道本身）
+  assertEqual(countOf(part, SYS_NS + "-spark"), 2, label + "：系统区曲线个数");
+  assertEqual(countOf(part, 'class="' + SYS_NS + '-meter"'), 2, label + "：系统区进度条个数");
+  // 顺序：系统区在卡片区之前
+  assert(
+    String(withSys).indexOf('class="' + SYS_NS + '-sys"') < String(withSys).indexOf('class="' + SYS_NS + '-cards"'),
+    label + "：系统区不在卡片区之前"
+  );
+  // 卡片区仍然在（系统区不是替代品）
+  assertEqual(countOf(withSys, 'class="' + SYS_NS + '-card"'), 4, label + "：加了系统区后卡块数变了");
+
+  // 反面对照：完全没有 system 键的老快照必须照常渲染、且不出现系统区
+  const legacy = render(internals.GpuPanel, { ...panelProps, snapshot });
+  assert(sysSlice(legacy) == null, label + "：没有 system 键却渲染了系统区");
+  assertEqual(countOf(legacy, 'class="' + SYS_NS + '-card"'), 4, label + "：老快照卡块数不对（向后兼容破了）");
+
+  // GPU 读取失败时也成对验：带 system → 错误文案 + 系统区都在；不带 → 只有错误文案
+  const failedWithSys = render(internals.GpuPanel, { ...panelProps, snapshot: { ...failedSnapshot, system: systemOk } });
+  includes(failedWithSys, failedSnapshot.reason, label + "：ok:false 带 system 时错误文案丢了");
+  assert(sysSlice(failedWithSys) != null, label + "：ok:false 带 system 时没画系统区");
+  includes(sysSlice(failedWithSys), "16.4 / 62.8 GB", label + "：ok:false 时系统区数值没画出来");
+  assertEqual(countOf(failedWithSys, 'class="' + SYS_NS + '-card"'), 0, label + "：ok:false 仍画了 GPU 卡块");
+  const failedBare = render(internals.GpuPanel, { ...panelProps, snapshot: failedSnapshot });
+  includes(failedBare, failedSnapshot.reason, label + "：ok:false 无 system 时错误文案丢了");
+  assert(sysSlice(failedBare) == null, label + "：ok:false 无 system 却画了系统区");
+
+  // 交换那段：0 / null 不显示，有值必须显示（成对）
+  for (const off of [0, null]) {
+    const m = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, swapTotalMiB: off } } }));
+    assert(m != null && !m.includes(t("swap")), label + "：swapTotalMiB=" + JSON.stringify(off) + " 仍显示交换");
+  }
+  const swapOn = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, swapTotalMiB: 8192, swapUsedMiB: 2150 } } }));
+  includes(swapOn, t("swap"), label + "：swapTotalMiB=8192 却不显示交换");
+  // 单个 load 缺失只省那一段，不整体丢掉
+  const oneLoad = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, load5: null } } }));
+  includes(oneLoad, "负载 1.20 / 0.80", label + "：缺 load5 时应只省那一段");
+
+  // 全 null：不抛错、值是 —、条是 na 态（宽 0、类名 na、不.hot/.warm 上色）
+  const nullPart = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: sysNullSnapshot }));
+  assert(nullPart != null, label + "：system 全 null 时系统区消失了");
+  includes(nullPart, ">—<", label + "：CPU 全 null 未显示 —");
+  includes(nullPart, "— / — GB", label + "：内存全 null 未显示 —");
+  assertEqual(countOf(nullPart, SYS_NS + "-meterfill-na"), 2, label + "：全 null 时条类名不是 na");
+  assertEqual(countOf(nullPart, 'style="width:0%"'), 2, label + "：全 null 时进度条宽度不是 0%");
+  for (const bad of [SYS_NS + "-meterfill-hot", SYS_NS + "-meterfill-warm", SYS_NS + "-meterfill-ok", SYS_NS + "-val-hot", SYS_NS + "-val-warm"]) {
+    assert(!nullPart.includes(bad), label + "：全 null 时系统区出现了 " + bad);
+  }
+  for (const bad of [t("load"), t("avail"), t("swap"), "核"]) {
+    assert(!nullPart.includes(bad), label + "：全 null 时仍显示小字段 " + bad);
+  }
+
+  // 上色阈值（渲染层面成对验）
+  const hot = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, cpuPct: 90 } } }));
+  includes(hot, SYS_NS + "-meterfill-hot", label + "：CPU 90% 没按 hot 上色");
+  includes(hot, SYS_NS + "-val-hot", label + "：CPU 90% 数值没按 hot 上色");
+  const okSide = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, cpuPct: 10 } } }));
+  includes(okSide, SYS_NS + "-meterfill-ok", label + "：CPU 10% 没按 ok 上色");
+  assert(!okSide.includes(SYS_NS + "-meterfill-hot"), label + "：CPU 10% 却用了 hot");
+  const warm = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, cpuPct: 70 } } }));
+  includes(warm, SYS_NS + "-meterfill-warm", label + "：CPU 70% 没按 warm 上色");
+  // 内存同理：90% 用 hot，10% 用 ok
+  const memHot = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, memUsedMiB: Math.round(64306 * 0.9) } } }));
+  assertEqual(countOf(memHot, SYS_NS + "-meterfill-hot"), 1, label + "：内存 90% 没按 hot 上色");
+  const memOk = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, memUsedMiB: Math.round(64306 * 0.1) } } }));
+  assert(!memOk.includes(SYS_NS + "-meterfill-hot"), label + "：内存 10% 却用了 hot");
+  return true;
+}
+
 /**
  * 二次确认条断言：confirming 那一行原地变成「确定结束 …？ [结束] [强制] [取消]」，
  * 其余行仍是普通结束按钮；失败结果文案留在自己那一行里。
@@ -773,6 +894,177 @@ item("props 位扫描：lib/client.js 全部调用合规", () => {
   return true;
 });
 
+item("系统区：CPU 总条 + 内存条（正反都验，真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return systemAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("系统区：CPU 总条 + 内存条（正反都验，MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? systemAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
+// ------------------------------------------------ 冻结契约字段名静态扫描
+
+const SYSTEM_FIELDS = [
+  "cpuPct",
+  "cpuCores",
+  "load1",
+  "load5",
+  "load15",
+  "memTotalMiB",
+  "memUsedMiB",
+  "memAvailMiB",
+  "swapTotalMiB",
+  "swapUsedMiB"
+];
+
+/** 扫 sys.<字段>：只许出现冻结契约里的字段名（拼错会静默变 undefined，界面上全成 —）。 */
+function scanSystemFields(src) {
+  const allowed = new Set(SYSTEM_FIELDS.concat(["system"]));
+  const hits = [];
+  const re = /\bsys\.([A-Za-z0-9_]+)/g;
+  let match;
+  while ((match = re.exec(src))) {
+    if (!allowed.has(match[1])) hits.push(match[1]);
+  }
+  return hits;
+}
+
+item("系统字段名扫描：先自测（拼错必须抓到、写对不误报）", () => {
+  const bad = "function S(sys){ return sys.cpuPercent + sys.memTotal + sys.load1; }";
+  assertEqual(scanSystemFields(bad).join(","), "cpuPercent,memTotal", "扫描器自测：没抓到拼错的字段名");
+  const good = "function S(sys){ return sys.cpuPct + sys.memTotalMiB + sys.load1; }";
+  assertEqual(scanSystemFields(good).length, 0, "扫描器自测：把正确写法误报了");
+  return true;
+});
+item("系统字段名扫描：client.js 只用契约里的名字，十个字段也都读了", () => {
+  const src = readFileSync(clientPath, "utf8");
+  const hits = scanSystemFields(src);
+  assert(hits.length === 0, "用了契约外的字段名：" + hits.join(", "));
+  for (const field of SYSTEM_FIELDS) includes(src, "sys." + field, "客户端没读 system." + field);
+  return true;
+});
+/** 从注入的 CSS 里取出 @container dshgp … { … } 整块（按花括号配对，不靠行）。 */
+function containerBlock(css) {
+  const at = String(css).indexOf("@container dshgp");
+  if (at < 0) return null;
+  const open = String(css).indexOf("{", at);
+  if (open < 0) return null;
+  let depth = 0;
+  for (let i = open; i < css.length; i++) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}") {
+      depth--;
+      if (depth === 0) return String(css).slice(at, i + 1);
+    }
+  }
+  return null;
+}
+
+item("窄屏样式：注入的 CSS 里系统区有收拢规则", () => {
+  assert(injectedCss.length > 0, "没拿到注入的 CSS 文本");
+  includes(injectedCss, "." + SYS_NS + "-sys{", "缺系统区样式");
+  includes(injectedCss, "." + SYS_NS + "-sysval{", "缺 -sysval 样式（小字要能换行）");
+  includes(injectedCss, "." + SYS_NS + "-meterfill-na{", "缺 na 态样式");
+  const cq = containerBlock(injectedCss);
+  assert(cq != null, "没有 @container dshgp 规则");
+  // 窄屏：曲线让位、系统区小字收拢、行布局重排
+  includes(cq, "." + SYS_NS + "-spark{display:none}", "窄屏没把迷你曲线让位出去");
+  includes(cq, "." + SYS_NS + "-sysval{", "窄屏规则里没收拢 -sysval（小字会把标签挤没）");
+  includes(cq, "." + SYS_NS + "-sys{", "窄屏规则里没有系统区块");
+  includes(cq, "." + SYS_NS + "-row{", "窄屏规则里没有行布局");
+  const cols = cq.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:\\s*(\\d+)px"));
+  assert(cols && Number(cols[1]) >= 24, "窄屏标签列宽度可疑（标签会被挤掉）：" + (cols ? cols[1] + "px" : "没匹配到列定义"));
+  return true;
+});
+
+// ------------------------------ 自检自身防复发：定义了却从不调用的检查函数（假绿的根源）
+
+/** 去掉注释与字符串内容：注释掉的调用、说明文字里的名字都不算真调用。 */
+function stripCommentsAndStrings(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const d = src[i + 1];
+    if (c === "/" && d === "/") {
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && d === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      i++;
+      while (i < n) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === c) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += '""';
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+/** 找出源码里定义了、但一次都没被调用的 *Assertions 函数（注释掉的调用不算）。 */
+function scanUncalledAssertions(src) {
+  const code = stripCommentsAndStrings(src);
+  const names = [];
+  const defRe = /\bfunction\s+([A-Za-z0-9_]*Assertions)\s*\(/g;
+  let match;
+  while ((match = defRe.exec(code))) {
+    if (names.indexOf(match[1]) < 0) names.push(match[1]);
+  }
+  const uncalled = [];
+  for (const name of names) {
+    const allRe = new RegExp("\\b" + name + "\\s*\\(", "g");
+    const defOnly = new RegExp("\\bfunction\\s+" + name + "\\s*\\(", "g");
+    let total = 0;
+    while (allRe.exec(code)) total++;
+    let defs = 0;
+    while (defOnly.exec(code)) defs++;
+    if (total - defs === 0) uncalled.push(name);
+  }
+  return uncalled;
+}
+
+item("自检自检：先证明「定义了不调用」会被抓到", () => {
+  // 夹具里的函数名用拼接写，免得这段源码本身被扫到
+  const ghost = "ghost" + "Assertions";
+  const real = "real" + "Assertions";
+  const bad = "function " + ghost + "(){ return true; } function " + real + "(){ return true; } " + real + "();";
+  assertEqual(scanUncalledAssertions(bad).join(","), ghost, "夹具：没抓到定义了不调用的检查函数");
+  const good = "function " + real + "(){ return true; } function wrap(){ " + real + "(null, \"x\"); }";
+  assertEqual(scanUncalledAssertions(good).length, 0, "夹具：把正确写法误报了");
+  // 调用被注释掉 / 只在说明文字里提一句，都算「没调用」
+  const commented = "function " + ghost + "(){ return true; } // " + ghost + "();";
+  assertEqual(scanUncalledAssertions(commented).join(","), ghost, "夹具：注释掉的调用被当成了真调用");
+  const mentioned = "function " + ghost + "(){ return true; } var s = \"" + ghost + "()\";";
+  assertEqual(scanUncalledAssertions(mentioned).join(","), ghost, "夹具：字符串里提一句被当成了真调用");
+  return true;
+});
+item("自检自检：本文件里每个 *Assertions 函数都真的被调用", () => {
+  const src = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const uncalled = scanUncalledAssertions(src);
+  assert(uncalled.length === 0, "定义了但一次没调用（等于没验）：" + uncalled.join(", "));
+  return true;
+});
+
 item("真实 React 缺失时按 SKIP 记录（不伪造 PASS）", () => {
   if (reactImpl && reactDomServer) return SKIP;
   console.log("      ↳ 说明：本机没有安装 react / react-dom，上面 REAL 渲染项已标 SKIP；MINI 项验证组件树结构。");
@@ -811,6 +1103,60 @@ item("toneVar：hot=红 / warm=黄 / ok=绿", () => {
   includes(toneVar(internals.tone("temp", 90)), "--dsw-alias-state-error-primary", "hot 不是红");
   includes(toneVar(internals.tone("temp", 75)), "--dsw-static-amber-400", "warm 不是黄");
   includes(toneVar(internals.tone("temp", 40)), "--dsw-static-green-400", "ok 不是绿");
+  return true;
+});
+item("tone(ratio) 系统占用比阈值", () => {
+  assertEqual(internals.tone("ratio", 90), "hot", "90");
+  assertEqual(internals.tone("ratio", 86), "hot", "86");
+  assertEqual(internals.tone("ratio", 85), "warm", "85（边界应算 warm）");
+  assertEqual(internals.tone("ratio", 70), "warm", "70");
+  assertEqual(internals.tone("ratio", 66), "warm", "66");
+  assertEqual(internals.tone("ratio", 65), "ok", "65（边界应算 ok）");
+  assertEqual(internals.tone("ratio", 10), "ok", "10");
+  assertEqual(internals.tone("ratio", null), "na", "null");
+  assertEqual(internals.tone("ratio", undefined), "na", "undefined");
+  return true;
+});
+item("系统格式化：fmtPct1 / fmtLoad / ratioOf", () => {
+  assertEqual(internals.fmtPct1(12.3), "12.3%", "fmtPct1(12.3)");
+  assertEqual(internals.fmtPct1(0), "0.0%", "fmtPct1(0)");
+  assertEqual(internals.fmtPct1(null), "—", "fmtPct1(null)");
+  assertEqual(internals.fmtLoad(1.2), "1.20", "fmtLoad(1.2)");
+  assertEqual(internals.fmtLoad(0), "0.00", "fmtLoad(0)");
+  assertEqual(internals.fmtLoad(null), "—", "fmtLoad(null)");
+  assertEqual(Math.round(internals.ratioOf(16794, 64306)), 26, "ratioOf(16794,64306)");
+  assertEqual(internals.ratioOf(5, 0), null, "total=0 应算 null");
+  assertEqual(internals.ratioOf(null, 64306), null, "used=null 应算 null");
+  assertEqual(internals.ratioOf(99999, 100), 100, "超界应夹到 100");
+  return true;
+});
+item("历史缓冲：换卡只清 GPU 序列、保留 __sys（选定行为）", () => {
+  const histRef = { current: {} };
+  const keyRef = { current: "" };
+  const SYS = internals.SYS_KEY;
+  internals.pushHistory(histRef, keyRef, sysSnapshot);
+  assertEqual(Object.keys(histRef.current).sort().join(","), "#0,#1,#2,#3," + SYS, "第一轮缓冲键");
+  assertEqual(histRef.current[SYS].cpu.length, 1, "CPU 序列点数");
+  assertEqual(histRef.current[SYS].mem.length, 1, "内存序列点数");
+  // 卡号集合变了：走掉的卡清掉，系统序列必须留着继续累加
+  internals.pushHistory(histRef, keyRef, { ...sysSnapshot, gpus: sysSnapshot.gpus.slice(0, 2) });
+  internals.pushHistory(histRef, keyRef, { ...sysSnapshot, gpus: sysSnapshot.gpus.slice(0, 2) });
+  assertEqual(Object.keys(histRef.current).sort().join(","), "#0,#1," + SYS, "换卡后缓冲键（应清 #2/#3、留 __sys）");
+  assertEqual(histRef.current[SYS].cpu.length, 3, "换卡后 CPU 序列点数（__sys 被误清了）");
+  // 换卡那一轮先清后推，所以两推之后 GPU 序列重新计数到 2（不是旧的 4 点）
+  assertEqual(histRef.current["#0"].util.length, 2, "换卡后 GPU 序列应重新计数（期望 2）");
+  assert(histRef.current["#3"] === undefined, "换卡后走掉的卡 #3 还留在缓冲里");
+  // 上限 60 点
+  for (let i = 0; i < 70; i++) internals.pushHistory(histRef, keyRef, sysSnapshot);
+  assertEqual(histRef.current[SYS].cpu.length, 60, "CPU 序列上限不是 60");
+  assertEqual(histRef.current[SYS].mem.length, 60, "内存序列上限不是 60");
+  assertEqual(histRef.current["#0"].util.length, 60, "GPU 序列上限不是 60");
+  // 老快照没有 system：不建 __sys
+  const h2 = { current: {} };
+  const k2 = { current: "" };
+  internals.pushHistory(h2, k2, snapshot);
+  assertEqual(h2.current[SYS], undefined, "没有 system 却也建了 __sys");
+  assertEqual(Object.keys(h2.current).length, 4, "老快照 GPU 序列键数");
   return true;
 });
 item("mergePrefs 吃垃圾数据回落默认", () => {

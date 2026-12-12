@@ -2,6 +2,7 @@
 // 自检：造假运行环境（假 ctx / 假 webServer / 假 req / 假 res），按真实执行
 // 顺序调用 lib/index.js 注册的路由，逐项断言并打印 PASS/FAIL；任一失败退出码 1。
 import { Readable } from 'node:stream'
+import { readFile } from 'node:fs/promises'
 import { apply } from './lib/index.js'
 
 const SNAPSHOT_PATH = '/dsh-gpu-top/snapshot'
@@ -60,7 +61,19 @@ function makeHarness(config, options = {}) {
   if (options.withWebServer !== false) services.webServer = fakeWebServer
   if (options.withConnection !== false) services.connection = fakeConnection
   const disposers = []
-  const logger = { info() {}, warn() {}, error() {} }
+  /** 假 logger：把三类日志都记下来，自检要数「只提醒了一次」这类断言。 */
+  const logs = { info: [], warn: [], error: [] }
+  const logger = {
+    info(msg) {
+      logs.info.push(String(msg))
+    },
+    warn(msg) {
+      logs.warn.push(String(msg))
+    },
+    error(msg) {
+      logs.error.push(String(msg))
+    }
+  }
   /** 假 effect：立刻跑 fn，拿到析构函数就存起来。 */
   const effect = (fn, label) => {
     const d = fn()
@@ -94,6 +107,7 @@ function makeHarness(config, options = {}) {
     routes,
     disposers,
     fenceCalls,
+    logs,
     get calls() {
       return callCount
     },
@@ -433,6 +447,128 @@ async function main() {
   process.kill = realKill
   check('8.6 整场自检从头到尾没有对任何真实进程发过信号', killCalls.length === 0,
     killCalls.length === 0 ? '尝试 kill 次数 0' : killCalls.map(c => `${String(c.pid)}/${String(c.signal)}`).join(','))
+
+  // ---- 9. 系统指标：CPU 总量 / 核心数 / 负载 / 内存 / swap ------------------
+  const sysH = makeHarness(undefined)
+  const sysPayload = JSON.parse((await sysH.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  const sys = sysPayload.system
+  check('9.1 payload.system 是对象；cpuPct 是 0..100 的有限数字；cpuCores 是正整数',
+    sys !== null && typeof sys === 'object' && !Array.isArray(sys)
+      && typeof sys.cpuPct === 'number' && Number.isFinite(sys.cpuPct) && sys.cpuPct >= 0 && sys.cpuPct <= 100
+      && Number.isInteger(sys.cpuCores) && sys.cpuCores > 0,
+    `cpuPct=${String(sys?.cpuPct)}% cpuCores=${String(sys?.cpuCores)}`)
+  const memOk =
+    typeof sys?.memTotalMiB === 'number' && sys.memTotalMiB > 0
+    && typeof sys?.memAvailMiB === 'number' && sys.memAvailMiB > 0
+    && typeof sys?.memUsedMiB === 'number' && sys.memUsedMiB >= 0 && sys.memUsedMiB <= sys.memTotalMiB
+    && Math.abs(sys.memUsedMiB - (sys.memTotalMiB - sys.memAvailMiB)) <= 1
+  check('9.2 内存三项合理：total>0、avail>0、0<=used<=total 且 used≈total-avail（误差 ≤1）',
+    memOk,
+    `total=${String(sys?.memTotalMiB)} used=${String(sys?.memUsedMiB)} avail=${String(sys?.memAvailMiB)} MiB`)
+  const swapOk =
+    typeof sys?.swapTotalMiB === 'number' && Number.isFinite(sys.swapTotalMiB) && sys.swapTotalMiB >= 0
+    && typeof sys?.swapUsedMiB === 'number' && Number.isFinite(sys.swapUsedMiB) && sys.swapUsedMiB >= 0
+    && sys.swapUsedMiB <= sys.swapTotalMiB
+  const loadOk = ['load1', 'load5', 'load15'].every(k => typeof sys?.[k] === 'number' && Number.isFinite(sys[k]) && sys[k] >= 0)
+  check('9.3 swap 是数字且 used<=total；load1/5/15 是数字且 >=0', swapOk && loadOk,
+    `swap=${String(sys?.swapUsedMiB)}/${String(sys?.swapTotalMiB)} load=${String(sys?.load1)}/${String(sys?.load5)}/${String(sys?.load15)}`)
+  const badSystem = findBadValues(sys ?? null, 'system')
+  check('9.4 system 里不出现 NaN / Infinity / undefined', badSystem.length === 0, badSystem.slice(0, 4).join(' | '))
+
+  const pctFirst = sys.cpuPct
+  const tsFirst = sysPayload.ts
+  await new Promise(resolve => setTimeout(resolve, 800))
+  const sysPayload2 = JSON.parse((await sysH.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  check('9.5 缓存过期后重新采集（ts 变了），两次 cpuPct 都是有限数字',
+    sysPayload2.ts !== tsFirst
+      && Number.isFinite(pctFirst)
+      && Number.isFinite(sysPayload2.system?.cpuPct),
+    `第一次 ${String(pctFirst)}%，第二次 ${String(sysPayload2.system?.cpuPct)}%`)
+
+  // 容错：注入一个「读 /proc 就抛错」的读取函数，GPU 必须照常，system 留空。
+  const brokenProc = makeHarness({ readProc: async () => { throw new Error('模拟：/proc 读不到') } })
+  const procFailBody = JSON.parse((await brokenProc.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  const procFields = ['cpuPct', 'load1', 'load5', 'load15', 'memTotalMiB', 'memUsedMiB', 'memAvailMiB', 'swapTotalMiB', 'swapUsedMiB']
+  check('9.6 /proc 读不到 → ok 仍 true、GPU 照常 4 张、system 里来自 /proc 的字段全 null',
+    procFailBody.ok === true && (procFailBody.gpus ?? []).length === 4
+      && procFields.every(field => procFailBody.system?.[field] === null),
+    `gpus=${String((procFailBody.gpus ?? []).length)} 张，system=${JSON.stringify(procFailBody.system ?? {})}`)
+  check('9.6b 核心数不靠 /proc（走 os.cpus()），读 /proc 失败时也仍然有值',
+    Number.isInteger(procFailBody.system?.cpuCores) && procFailBody.system.cpuCores > 0,
+    `cpuCores=${String(procFailBody.system?.cpuCores)}`)
+  await new Promise(resolve => setTimeout(resolve, 800))
+  await brokenProc.call(SNAPSHOT_PATH, { method: 'GET' })
+  const sysWarns = brokenProc.logs.warn.filter(msg => msg.includes('系统指标'))
+  check('9.7 连采两次也只提醒一次（每秒轮询不会把日志刷满）', sysWarns.length === 1,
+    `提醒 ${String(sysWarns.length)} 次${sysWarns.length > 0 ? `：${sysWarns[0]}` : ''}`)
+
+  // 回落路径：缺 MemAvailable 的老内核，用 Free+Buffers+Cached+SReclaimable 顶上。
+  const fakeMeminfo = async path => {
+    if (String(path).endsWith('/meminfo')) {
+      return [
+        'MemTotal:        1024000 kB',
+        'MemFree:          200000 kB',
+        'Buffers:           50000 kB',
+        'Cached:           300000 kB',
+        'SReclaimable:     100000 kB',
+        'SwapTotal:        512000 kB',
+        'SwapFree:         512000 kB',
+        ''
+      ].join('\n')
+    }
+    return readFile(path, 'utf8')
+  }
+  const fallback = makeHarness({ readProc: fakeMeminfo })
+  const fbBody = JSON.parse((await fallback.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  const expectAvail = Math.round((200000 + 50000 + 300000 + 100000) / 1024)
+  const expectTotal = Math.round(1024000 / 1024)
+  check('9.8 缺 MemAvailable 时回落到 Free+Buffers+Cached+SReclaimable',
+    fbBody.system?.memAvailMiB === expectAvail
+      && fbBody.system?.memTotalMiB === expectTotal
+      && fbBody.system?.memUsedMiB === expectTotal - expectAvail
+      && fbBody.system?.swapTotalMiB === Math.round(512000 / 1024)
+      && fbBody.system?.swapUsedMiB === 0,
+    `avail=${String(fbBody.system?.memAvailMiB)}（期望 ${String(expectAvail)}）used=${String(fbBody.system?.memUsedMiB)} swap=${String(fbBody.system?.swapUsedMiB)}/${String(fbBody.system?.swapTotalMiB)}`)
+
+  // ---- 10. GPU 失败时也要带上 system（客户端先画系统区再画错误提示）--------
+  // (a) 只有 nvidia-smi 坏：system 必须是真数据。
+  const gpuFail = makeHarness({ nvidiaSmiPath: '/nonexistent/nvidia-smi-xyz' })
+  const gpuFailBody = JSON.parse((await gpuFail.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  const keyOrder = Object.keys(gpuFailBody).slice(0, 8).join(',')
+  check('10.1 GPU 失败（nvidia-smi 不存在）→ ok:false 且 gpus 是空数组、字段顺序不变',
+    gpuFailBody.ok === false && Array.isArray(gpuFailBody.gpus) && gpuFailBody.gpus.length === 0
+      && keyOrder === 'ok,backend,driver,cuda,ts,gpus,system,config',
+    `keys=${keyOrder} reason=${String(gpuFailBody.reason)}`)
+  check('10.2 GPU 失败时 system 仍是真数据：memTotalMiB>0、cpuPct 是 0..100 的有限数',
+    gpuFailBody.system !== null && typeof gpuFailBody.system === 'object'
+      && typeof gpuFailBody.system.memTotalMiB === 'number' && gpuFailBody.system.memTotalMiB > 0
+      && typeof gpuFailBody.system.cpuPct === 'number' && Number.isFinite(gpuFailBody.system.cpuPct)
+      && gpuFailBody.system.cpuPct >= 0 && gpuFailBody.system.cpuPct <= 100,
+    `system=${JSON.stringify(gpuFailBody.system ?? {})}`)
+  // (b) GPU 和 /proc 一起坏：系统区降级成 null，但绝不刷屏。
+  const bothFail = makeHarness({
+    nvidiaSmiPath: '/nonexistent/nvidia-smi-xyz',
+    readProc: async () => { throw new Error('模拟：/proc 读不到') }
+  })
+  const bothBody = JSON.parse((await bothFail.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  check('10.3 GPU + /proc 双失败 → ok:false、/proc 来源字段全 null、cpuCores 仍是正整数',
+    bothBody.ok === false
+      && procFields.every(field => bothBody.system?.[field] === null)
+      && Number.isInteger(bothBody.system?.cpuCores) && bothBody.system.cpuCores > 0,
+    `system=${JSON.stringify(bothBody.system ?? {})}`)
+  await new Promise(resolve => setTimeout(resolve, 800))
+  const cooldownStart = Date.now()
+  const bothBody2 = JSON.parse((await bothFail.call(SNAPSHOT_PATH, { method: 'GET' }, 2000)).body)
+  const cooldownMs = Date.now() - cooldownStart
+  check('10.4 失败冷却期再问一次：照样 ok:false、不 fork 但仍带 system 骨架、响应有界',
+    bothBody2.ok === false && Array.isArray(bothBody2.gpus) && bothBody2.gpus.length === 0
+      && bothBody2.system !== undefined && cooldownMs < 600,
+    `耗时 ${String(cooldownMs)}ms`)
+  const bothWarns = bothFail.logs.warn
+  check('10.5 双失败连采两次也不刷日志（系统指标只提醒一次，总共不超过两条）',
+    bothWarns.filter(msg => msg.includes('系统指标')).length === 1 && bothWarns.length <= 2,
+    `warn 共 ${String(bothWarns.length)} 条：${bothWarns.map(m => m.split('：')[0]).join(' | ')}`)
+  console.log(`[INFO] 失败路径实测：首次（要 fork 一次试 nvidia-smi）+ 冷却期内再采（只读 /proc）= ${String(cooldownMs)}ms`)
 
   // ---- 汇总 ---------------------------------------------------------------
   console.log('')

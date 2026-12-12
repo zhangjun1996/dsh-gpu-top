@@ -10,6 +10,8 @@
 
 - 顶部：状态点（绿/黄/红/灰）、暂停/继续、刷新间隔（0.5s/1s/2s/5s/10s）、
   排序（卡号 / 显存 / 利用率）、进程表开关、驱动与 CUDA 版本、最后采样时间。
+- 系统区（在卡片区上方，横跨整行）：整机 CPU 一条总条（**不按核拆分**，小字显示核数与 1/5/15 分钟负载）、
+  内存一条（used/total，小字显示可用内存与交换）。两行都带迷你历史曲线。
 - 每张卡一块：利用率、显存 used/total、温度、功耗四行仪表，每行带 nvitop 式迷你历史曲线
   （保留最近 60 个点）。取不到的字段（比如某些卡的风扇、显存温度）显示 `—`。
 - 进程表：PID、用户、显存占用、进程名（悬停看完整命令行）、运行时长，按显存降序，
@@ -95,8 +97,14 @@ bash /home/zhangjun/Documents/deepseek-harness/default-workspace/install-gpu-top
 
 ### 快照字段（宿主半 ↔ 客户端半的硬契约，改一边必须同步另一边）
 
-顶层：`ok` / `backend` / `driver` / `cuda` / `ts` / `gpus[]` / `config{pollMs,showProcesses,allowKill,maxProcesses}`；
+顶层：`ok` / `backend` / `driver` / `cuda` / `ts` / `system{}` / `gpus[]` / `config{pollMs,showProcesses,allowKill,maxProcesses}`；
 失败时：`ok:false` + `reason` + `ts`（HTTP 仍是 200）。
+
+`system{}` 整机（不拆核，直接读 `/proc`，不起子进程）：`cpuPct`（0..100，由 `/proc/stat` 相邻两次采样差算出）
+`cpuCores` `load1` `load5` `load15` `memTotalMiB` `memUsedMiB`（= total − available）`memAvailMiB`
+`swapTotalMiB`（无交换则为 0）`swapUsedMiB`。这一块读失败时相关字段填 `null`（`cpuCores` 走 `os.cpus()`，不依赖 `/proc`，仍会有值），GPU 部分照常返回。
+**GPU 整体读取失败（`ok:false`）时也带上 `system`**，界面把系统区画在错误提示之前——驱动出问题时你仍然看得到 CPU 和内存。
+界面缺了 `system`（老快照）也必须能渲染。
 
 `gpus[]` 每张卡：`index` `name` `uuid` `utilPct` `memUtilPct` `memUsedMiB` `memFreeMiB` `memTotalMiB`
 `tempC` `memTempC` `powerW` `powerLimitW` `fanPct` `clockSm` `clockMaxSm` `pstate` `processes[]`。
