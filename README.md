@@ -41,9 +41,26 @@ plugin row to the profile's own `cordis.patch.yml` (backup kept alongside). The 
 `dsh-hmr` watches that file and hot-loads the new row; a browser refresh picks up the
 client half (a PWA install must be fully quit and reopened).
 
-**B — the official bundle path**: publish the package (or point at it with a `file:` spec)
-and add it to the profile's bundle stack; `dsh.bundle.patch` inserts the row at boot.
-A and B must not both be used — the same id would be inserted twice.
+**B — install from npm (the only variant with working update checks)**: this package is published as
+the npm package **`dsh-gpu-top`**; install it by name from the Web Plugins page, or through
+`plugin_manager` → `install_bundle` with target `dsh-gpu-top`. `dsh.bundle.patch` inserts the row at
+boot. A and B must not both be used — the same id would be inserted twice.
+
+Why a git-installed copy never reports an update: DSH asks the package manager
+(`pnpm view <name> versions time dist-tags`) and only lists versions **greater than the installed
+one**. The source is explicit about the other two cases — a git source "lists no versions"
+(`installed from Git, which lists no versions`), and a hand-copied directory is not a profile
+dependency at all.
+
+| How it was installed | Update check | How to update |
+|---|---|---|
+| from npm, by name | **works** | press Update in the Plugins page, or ask the agent to upgrade |
+| from a git URL (`github:` shorthand included) | never | uninstall, install by name from npm; or `git pull` + re-run the mount script |
+| hand-copied directory | never | re-run the mount script's `apply` |
+
+To switch a machine that was installed from git: uninstall it first (that removes the row it
+inserted), then install `dsh-gpu-top` by name and reload the browser. From then on every new version
+number the author publishes shows up as an available update.
 
 pnpm-based installs re-align the profile's dependencies, which has previously overwritten
 hand-patched plugin files in this profile; that is why route A is the default here.

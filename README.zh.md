@@ -41,11 +41,29 @@ bash /home/zhangjun/Documents/deepseek-harness/default-workspace/install-gpu-top
 另外注意：将来在这个 profile 里跑 pnpm 装别的东西，有把这个手工拷进去的目录清掉的可能，
 重跑一次 `apply` 就恢复。
 
-### B. 正式安装（走 npm/bundle 栈）
+### B. 从 npm 正式安装（想要「检查更新」就用这种）
 
-把包发布或指向本地路径后加进 profile 的 bundles；本包 `package.json` 里已声明
-`dsh.bundle.patch: ./cordis.patch.yml`，启动时由它插入插件行。
+本包发布为 npm 包 **`dsh-gpu-top`**（版本号就是更新的依据）。在 DSH 网页的「插件」页里按名字装，
+或让智能体用 `plugin_manager` 的 `install_bundle`、target 填 `dsh-gpu-top`。
+`package.json` 里已声明 `dsh.bundle.patch: ./cordis.patch.yml`，启动时由它插入插件行。
 **A 和 B 只能用一种**，两边同时插入同一个 id 会冲突。
+
+#### 为什么用 git 地址装的从来提示不了更新
+
+DSH 的「检查更新」只问包管理器（`pnpm view <包名> versions time dist-tags`），
+并且只列出**版本号大于已装版本**的候选。源码里对另外两种来源写得很明确：
+git 来源「不列版本」（`installed from Git, which lists no versions`）；
+手工拷进 `node_modules` 的根本不算「这个 profile 里装的第三方包」。
+
+| 安装方式 | 会提示更新吗 | 怎么更新 |
+|---|---|---|
+| 从 npm 按名字装 | **会** | 插件页点「更新」，或让智能体升级到新版本号 |
+| git 地址装（`github:` 简写也算） | 不会 | 卸载后按名字从 npm 重装；或手动 `git pull` 后重跑挂载脚本 |
+| 手工拷目录 | 不会 | 重跑挂载脚本的 `apply` |
+
+把一台已经在用 git 安装的机器切过来：先卸载旧的（会撤掉它插入的插件行），
+再按名字安装 `dsh-gpu-top`，刷新浏览器。之后作者每发布一个新版本号，
+这边就能在插件页看到「有更新」。
 
 ## 改了代码之后怎么生效
 
