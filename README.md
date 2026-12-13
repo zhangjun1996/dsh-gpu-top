@@ -73,11 +73,19 @@ hand-patched plugin files in this profile; that is why route A is the default he
 
 - **The patch row changed** (added/removed): `dsh-hmr` hot-loads the row; no dsh-web restart needed.
 - **`lib/index.js` changed**: the module is already imported in the running process, so syncing the
-  file is not enough. Re-instantiate the row — toggle `dsh-gpu-top` off and on in the plugin manager
-  (equivalently `plugin_manager set_plugin include:dsh-gpu-top enabled=false`, then `true`). Verified:
-  after the toggle the new code is live (the auth gate went from allowing 200 to answering 401), and
-  `systemctl --user restart dsh-web.service` — which would kill running sessions — is not required.
-- **`lib/client.js` changed**: reload the browser tab; an installed PWA must be fully quit and reopened.
+  file is not enough. Two ways to re-instantiate the row, try in order:
+  1. Toggle `dsh-gpu-top` off and on in the plugin manager (equivalently `plugin_manager set_plugin
+     include:dsh-gpu-top enabled=false`, then `true`). **Caveat**: when the row is registered through
+     `- insert:`, the manager answers `unaddressable` ("no unique patch target") — use step 2 instead.
+  2. Edit my marked block in the patch file (for example change one comment line under
+     `# >>> dsh-gpu-top mount`); `dsh-hmr` reloads the row. Verified live this way, and
+     `systemctl --user restart dsh-web.service` — which would kill running sessions — is not required.
+     Back the patch file up first, and keep the markers around only your own rows.
+- **`lib/client.js` changed**: **force-refresh** the browser (Ctrl+Shift+R / Cmd+Shift+R). A plain
+  refresh was observed serving the cached old UI file, which looks like "the server is new but the new
+  fields never appear". An installed PWA must be fully quit and reopened.
+- From the command line `curl` only ever gets 401 (the routes have a login gate), so the final check
+  has to happen in the browser.
 
 ## Options
 

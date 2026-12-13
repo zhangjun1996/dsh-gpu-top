@@ -72,11 +72,16 @@ git 来源「不列版本」（`installed from Git, which lists no versions`）�
 - **补丁行变了**（加/删这一行）：`dsh-hmr` 会热加载整行，不用重启 dsh-web。实测加行后几秒内
   `GET /dsh-gpu-top/snapshot` 就返回 200。
 - **包里的 `lib/index.js` 变了**：进程里已经 import 过的模块不会自动换，只同步文件是不够的
-  （实测：拷好新文件后 curl 仍是旧行为）。让这一行重新实例化即可 —— 在插件管理里把 `dsh-gpu-top`
-  关掉再打开（命令行等价：`plugin_manager` 对 `include:dsh-gpu-top` 先 `enabled=false` 再 `true`）。
-  实测这样切换后新代码立刻生效（来源闸门从「放行 200」变成「未登录 401」），**不需要**
-  `systemctl --user restart dsh-web.service`（那会打断正在跑的会话）。
-- **`lib/client.js` 变了**：浏览器要刷新；装成 PWA 的窗口要完全退出再打开。
+  （实测：拷好新文件后 curl 仍是旧行为）。两种让它重新实例化的办法，按顺序试：
+  1. 在插件管理里把 `dsh-gpu-top` 关掉再打开（命令行等价：`plugin_manager` 对 `include:dsh-gpu-top`
+     先 `enabled=false` 再 `true`）。**注意**：这一行如果是用 `- insert:` 登记的，管理器会回
+     `unaddressable`（"no unique patch target"），此时走第 2 条。
+  2. 改补丁文件里我那段标记块（比如在 `# >>> dsh-gpu-top mount` 下面改一行注释），`dsh-hmr` 会重新
+     加载整行。实测这样就换成了新代码，**不需要** `systemctl --user restart dsh-web.service`
+     （那会打断正在跑的会话）。改补丁文件前先备份，标记块只圈自己的行，别把别人插的行圈进来。
+- **`lib/client.js` 变了**：浏览器要**强制刷新**（Ctrl+Shift+R / Cmd+Shift+R）。实测普通刷新会用缓存里
+  的旧界面文件，表现就是「服务端已经是新的、界面上却看不到新字段」；装成 PWA 的窗口要完全退出再打开。
+- 从命令行 `curl` 只能拿到 401（路由有登录闸门），所以最终确认要在浏览器里看。
 
 ## 可选配置
 
