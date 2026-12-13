@@ -667,7 +667,7 @@ item("样式只用 --dsw-*/--ds-* 变量且都带静态兜底色", () => {
   }
   return true;
 });
-// 系统区假数据（字段名照冻结契约）：16794/64306 MiB → 16.4 / 62.8 GB；可用 41.2 GB；交换 2.1 / 8 GB。
+// 系统区假数据（字段名照冻结契约）：16794/64306 MiB → 16.4 / 62.8 GB；可用 41.2 GB。契约里已不含 swap 字段。
 const systemOk = {
   cpuPct: 12.3,
   cpuCores: 16,
@@ -676,9 +676,7 @@ const systemOk = {
   load15: 0.8,
   memTotalMiB: 64306,
   memUsedMiB: 16794,
-  memAvailMiB: 42188,
-  swapTotalMiB: 8192,
-  swapUsedMiB: 2150
+  memAvailMiB: 42188
 };
 const systemAllNull = {
   cpuPct: null,
@@ -688,13 +686,156 @@ const systemAllNull = {
   load15: null,
   memTotalMiB: null,
   memUsedMiB: null,
-  memAvailMiB: null,
-  swapTotalMiB: null,
-  swapUsedMiB: null
+  memAvailMiB: null
 };
 const sysSnapshot = { ...snapshot, system: systemOk };
 const sysNullSnapshot = { ...snapshot, system: systemAllNull };
+// 新增字段：已开机 / 开机时刻 / 用户 / 平台 / 架构 / 主机名
+const systemMeta = { ...systemOk, uptimeS: 276000, bootAtMs: null, user: "zhangjun", platform: "linux", arch: "x86_64", hostname: "workstation" };
+const sysMetaSnapshot = { ...snapshot, system: systemMeta };
+// 只有老字段（没有上面这些新字段）——兼容老宿主快照
+const systemLegacy = { ...systemOk };
+const sysLegacySnapshot = { ...snapshot, system: systemLegacy };
+// 更老的宿主：还带着已从契约里删掉的 swap 字段 → 界面不许再画「交换」
+const systemOldSwap = { ...systemOk, swapTotalMiB: 8192, swapUsedMiB: 2150 };
+const sysOldSwapSnapshot = { ...snapshot, system: systemOldSwap };
+// Windows 形状：没有 loadavg，但有 CPU / 内存 / 开机时长 / 用户
+const systemWin = {
+  cpuPct: 37.5,
+  cpuCores: 8,
+  load1: null,
+  load5: null,
+  load15: null,
+  memTotalMiB: 16384,
+  memUsedMiB: 9216,
+  memAvailMiB: 7168,
+  uptimeS: 276000,
+  bootAtMs: null,
+  user: "zhangjun",
+  platform: "win32",
+  arch: "x64",
+  hostname: "DESKTOP-01"
+};
+const sysWinSnapshot = { ...snapshot, system: systemWin };
 const SYS_NS = "dsh-gpu-top";
+
+/** 取系统区那行小字（-sysmeta）里的文本；没有这一行返回 null。 */
+function sysMetaOf(markup) {
+  const m = String(markup).match(new RegExp('class="' + SYS_NS + '-sysmeta">([^<]*)<'));
+  return m ? m[1] : null;
+}
+
+/** 取系统区容器的 title（platform / arch 应该只出现在这里）。 */
+function sysTitleOf(markup) {
+  const m = String(markup).match(new RegExp('class="' + SYS_NS + '-sys" title="([^"]*)"'));
+  return m ? m[1] : null;
+}
+
+/**
+ * 已开机时长 + 登录用户 + 平台/架构 的断言（正反成对）。
+ */
+function sysMetaAssertions(render, label) {
+  const zh = makeT("zh");
+  const en = makeT("en");
+
+  // 正面：中文下「已开机 3 天 4 小时 · 用户 zhangjun」都要出现
+  const zhMarkup = render(internals.GpuPanel, { ...panelProps, snapshot: sysMetaSnapshot, lang: "zh-CN" });
+  const zhMeta = sysMetaOf(zhMarkup);
+  assert(zhMeta != null, label + "：带 uptimeS/user 的快照没有渲染 -sysmeta 行");
+  includes(zhMeta, zh("up", { t: "3 天 4 小时" }), label + "：缺「已开机 3 天 4 小时」");
+  includes(zhMeta, zh("user", { name: "zhangjun" }), label + "：缺「用户 zhangjun」");
+  // 用户名当文本渲染：整行内容就是「已开机 … · 用户 …」，没被拼进 class / 属性
+  assertEqual(zhMeta, zh("up", { t: "3 天 4 小时" }) + " · " + zh("user", { name: "zhangjun" }), label + "：小字内容或顺序不对");
+  assertEqual(countOf(zhMarkup, 'class="' + SYS_NS + '-sysmeta"'), 1, label + "：-sysmeta 行数量不对");
+  // 用户名只当文本渲染：不许进 className / style / data-*。
+  // title 是白名单：进程表「用户」列的悬停提示（lib/client.js 老行为），值与单元格里同一个，React 会转义，不是注入。
+  assertEqual(countOf(String(sysSlice(zhMarkup)), "zhangjun"), 1, label + "：系统区里用户名出现次数不对（进程表用户列也有同名用户，所以只数系统区那一段）");
+  assert(!/class="[^"]*zhangjun/.test(zhMarkup), label + "：用户名被拼进了 class");
+  assert(!/style="[^"]*zhangjun/.test(zhMarkup), label + "：用户名被拼进了 style");
+  assert(!/data-[a-z-]*="[^"]*zhangjun/.test(zhMarkup), label + "：用户名被拼进了 data-* 属性");
+  assert(!/title="[^"]*zhangjun/.test(String(sysSlice(zhMarkup))), label + "：系统区自己的 title 里混进了用户名");
+
+  // 英文：短式 up 3d 4h / user zhangjun
+  const enMarkup = render(internals.GpuPanel, { ...panelProps, snapshot: sysMetaSnapshot, lang: "en-US", t: en });
+  const enMeta = sysMetaOf(enMarkup);
+  assert(enMeta != null, label + "：英文快照没有 -sysmeta 行");
+  // 先查单位本地化：这条挂了就是「英文界面下开机时长还是中文单位」那个 bug
+  assert(!/天|小时|分/.test(enMeta), label + "：英文界面下开机时长还是中文单位（" + enMeta + "）");
+  includes(enMeta, "up 3d 4h", label + "：英文缺 up 3d 4h");
+  includes(enMeta, "user zhangjun", label + "：英文缺 user zhangjun");
+  // 成对：中文不许出现英文短式
+  assert(/(\d+d \d+h)/.test(enMeta), label + "：英文短式（3d 4h）没生效");
+  assert(!/(\d+d \d+h)/.test(zhMeta), label + "：中文界面混进了英文短式");
+
+  // platform / arch 只进 title，不进版面
+  const title = sysTitleOf(zhMarkup);
+  assert(title != null, label + "：系统区没有 title 属性");
+  includes(title, "linux x86_64", label + "：title 里没有 platform / arch");
+  assert(!zhMeta.includes("linux") && !zhMeta.includes("x86_64"), label + "：platform / arch 占版面了");
+
+  // 反面对照：user 缺失 / 空串 / 非字符串 → 用户段不出现，且不抛错；已开机段留着
+  for (const badUser of [null, "", "   ", 12345, {}, undefined]) {
+    const m = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysMetaSnapshot, system: { ...systemMeta, user: badUser } }, lang: "zh-CN" }));
+    assert(m != null, label + "：user=" + JSON.stringify(badUser) + " 时整行小字都不见了");
+    assert(!m.includes("用户") && !m.includes("zhangjun"), label + "：user=" + JSON.stringify(badUser) + " 仍显示用户段");
+    includes(m, zh("up", { t: "3 天 4 小时" }), label + "：user 缺失时把已开机段也带走了");
+  }
+  // 两个都没有 → 整行不画（不留空的 · 尾巴）
+  const noMeta = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: sysLegacySnapshot, lang: "zh-CN" }));
+  assert(noMeta == null, label + "：没有 uptimeS/user 却画了 -sysmeta 行");
+  // 只有 user、没有 uptimeS → 只有用户段
+  const onlyUser = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysMetaSnapshot, system: { ...systemMeta, uptimeS: null } }, lang: "zh-CN" }));
+  assertEqual(onlyUser, zh("user", { name: "zhangjun" }), label + "：只有 user 时小字内容不对");
+
+  // Windows 形状：load* 为 null → 不出现「负载」，也不许把 null 当 0（契约里已无 swap 字段）
+  const winMarkup = render(internals.GpuPanel, { ...panelProps, snapshot: sysWinSnapshot, lang: "zh-CN" });
+  const winPart = sysSlice(winMarkup);
+  assert(winPart != null, label + "：win32 形状的快照没画系统区");
+  includes(winPart, ">37.5%<", label + "：win32 下 CPU 值没显示");
+  includes(winPart, "9 / 16 GB", label + "：win32 下内存 used/total 不对");
+  includes(winPart, "可用 7 GB", label + "：win32 下可用内存不对");
+  includes(winPart, "8 核", label + "：win32 下核数不对");
+  assert(!winPart.includes(zh("load")), label + "：win32（load 为 null）仍显示负载");
+  assert(!winPart.includes("交换") && !/swap/i.test(winPart), label + "：win32 下出现了交换（契约里已删）");
+  for (const zero of [/\b0\.00\b/, /负载 0/, />0</, />0\.0%</, /width:0%/]) {
+    assert(!zero.test(winPart), label + "：win32 下把 null 当 0 显示了（匹配 " + zero + "）");
+  }
+  includes(String(sysTitleOf(winMarkup)), "win32 x64 DESKTOP-01", label + "：win32 的 title 缺 platform / arch / hostname");
+  includes(sysMetaOf(winMarkup), "已开机 3 天 4 小时", label + "：win32 下没有已开机时长");
+  // 成对正面：Linux 形状（load 有值）时「负载」必须在
+  const linuxPart = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: sysMetaSnapshot, lang: "zh-CN" }));
+  includes(linuxPart, zh("load"), label + "：Linux 形状却不显示负载");
+  includes(linuxPart, "负载 1.20 / 0.90 / 0.80", label + "：Linux 形状负载数值不对");
+
+  // 旧字段回潮防线：快照里还带已删除的 swapTotalMiB / swapUsedMiB → 不许再出现「交换」，也不抛错
+  const oldSwap = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: sysOldSwapSnapshot, lang: "zh-CN" }));
+  assert(oldSwap != null, label + "：带旧 swap 字段的快照没画系统区");
+  assert(!oldSwap.includes("交换") && !/swap/i.test(oldSwap), label + "：已从契约删掉的 swap 字段又被画出来了");
+  includes(oldSwap, "可用 41.2 GB", label + "：带旧 swap 字段时可用内存段丢了");
+
+  // bootAtMs 反推护栏：坏值 / 未来时刻 / 超上限 → 整段不显示；正常时刻 → 正常显示
+  const badBoot = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysMetaSnapshot, system: { ...systemMeta, uptimeS: null, bootAtMs: 1 } }, lang: "zh-CN" }));
+  assert(badBoot != null, label + "：bootAtMs 是坏值时整行小字都不见了");
+  assert(!badBoot.includes(zh("up").split(" ")[0]), label + "：bootAtMs=1（epoch 1ms）仍显示已开机（会算出荒谬天数）");
+  includes(badBoot, zh("user", { name: "zhangjun" }), label + "：bootAtMs 坏值把用户段也带走了");
+  // 多给一分钟余量，避免 Date.now() 抖动导致天数掉到边界
+  const goodBoot = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysMetaSnapshot, system: { ...systemMeta, uptimeS: null, bootAtMs: Date.now() - (3 * 86400 + 60) * 1000 } }, lang: "zh-CN" }));
+  includes(goodBoot, zh("up", { t: "3 天" }), label + "：bootAtMs 正常时刻应反推出已开机 3 天");
+  const futureBoot = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysMetaSnapshot, system: { ...systemMeta, uptimeS: null, bootAtMs: Date.now() + 864000000 } }, lang: "zh-CN" }));
+  assert(futureBoot != null && !futureBoot.includes(zh("up").split(" ")[0]), label + "：bootAtMs 在未来仍显示已开机");
+  const hugeUptime = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysMetaSnapshot, system: { ...systemMeta, uptimeS: internals.MAX_UPTIME_S + 1, bootAtMs: null } }, lang: "zh-CN" }));
+  assert(hugeUptime != null && !hugeUptime.includes(zh("up").split(" ")[0]), label + "：uptimeS 超上限仍显示已开机");
+
+  // 老快照：有 system 但没有 uptimeS / user 这些新字段 → 不抛错、系统区照常、两段都不出现
+  const legacyPart = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: sysLegacySnapshot, lang: "zh-CN" }));
+  assert(legacyPart != null, label + "：老 system 没画系统区");
+  includes(legacyPart, ">CPU<", label + "：老 system 缺 CPU 行");
+  includes(legacyPart, "16.4 / 62.8 GB", label + "：老 system 缺内存值");
+  assert(!legacyPart.includes(zh("up").split(" ")[0]), label + "：老 system 出现了已开机段");
+  assert(!legacyPart.includes(zh("user").split(" ")[0]), label + "：老 system 出现了用户段");
+  assertEqual(sysTitleOf(render(internals.GpuPanel, { ...panelProps, snapshot: sysLegacySnapshot, lang: "zh-CN" })), zh("sysTitle"), label + "：没有 platform/arch/hostname 时 title 不该带括号");
+  return true;
+}
 
 /** 取标记里系统区那一段（-sys 到 -cards 之间），用于「这一段里有没有 X」的断言。 */
 function sysSlice(markup) {
@@ -717,7 +858,8 @@ function systemAssertions(render, label) {
   includes(part, ">12.3%<", label + "：CPU 值不是一位小数百分比");
   includes(part, "16.4 / 62.8 GB", label + "：内存 used/total 串不对");
   includes(part, "16 核 · 负载 1.20 / 0.90 / 0.80", label + "：CPU 小字（核数 + 负载）不对");
-  includes(part, "可用 41.2 GB · 交换 2.1 / 8 GB", label + "：内存小字（可用 + 交换）不对");
+  includes(part, "可用 41.2 GB", label + "：内存小字（可用）不对");
+  assert(!part.includes("交换") && !/swap/i.test(part), label + "：契约里已删的交换字段又出现了");
   // 系统区两行：2 条曲线 + 2 条进度条轨道（meterfill 一条轨道上有两个同名前缀，数轨道本身）
   assertEqual(countOf(part, SYS_NS + "-spark"), 2, label + "：系统区曲线个数");
   assertEqual(countOf(part, 'class="' + SYS_NS + '-meter"'), 2, label + "：系统区进度条个数");
@@ -744,13 +886,6 @@ function systemAssertions(render, label) {
   includes(failedBare, failedSnapshot.reason, label + "：ok:false 无 system 时错误文案丢了");
   assert(sysSlice(failedBare) == null, label + "：ok:false 无 system 却画了系统区");
 
-  // 交换那段：0 / null 不显示，有值必须显示（成对）
-  for (const off of [0, null]) {
-    const m = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, swapTotalMiB: off } } }));
-    assert(m != null && !m.includes(t("swap")), label + "：swapTotalMiB=" + JSON.stringify(off) + " 仍显示交换");
-  }
-  const swapOn = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, swapTotalMiB: 8192, swapUsedMiB: 2150 } } }));
-  includes(swapOn, t("swap"), label + "：swapTotalMiB=8192 却不显示交换");
   // 单个 load 缺失只省那一段，不整体丢掉
   const oneLoad = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, load5: null } } }));
   includes(oneLoad, "负载 1.20 / 0.80", label + "：缺 load5 时应只省那一段");
@@ -765,7 +900,7 @@ function systemAssertions(render, label) {
   for (const bad of [SYS_NS + "-meterfill-hot", SYS_NS + "-meterfill-warm", SYS_NS + "-meterfill-ok", SYS_NS + "-val-hot", SYS_NS + "-val-warm"]) {
     assert(!nullPart.includes(bad), label + "：全 null 时系统区出现了 " + bad);
   }
-  for (const bad of [t("load"), t("avail"), t("swap"), "核"]) {
+  for (const bad of [t("load"), t("avail"), "核", "交换"]) {
     assert(!nullPart.includes(bad), label + "：全 null 时仍显示小字段 " + bad);
   }
 
@@ -904,6 +1039,16 @@ item("系统区：CPU 总条 + 内存条（正反都验，MINI 自带渲染器�
     : SKIP;
 });
 
+item("系统区：已开机 + 用户 + 平台架构（正反都验，真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return sysMetaAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("系统区：已开机 + 用户 + 平台架构（正反都验，MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? sysMetaAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
 // ------------------------------------------------ 冻结契约字段名静态扫描
 
 const SYSTEM_FIELDS = [
@@ -915,8 +1060,12 @@ const SYSTEM_FIELDS = [
   "memTotalMiB",
   "memUsedMiB",
   "memAvailMiB",
-  "swapTotalMiB",
-  "swapUsedMiB"
+  "uptimeS",
+  "bootAtMs",
+  "user",
+  "platform",
+  "arch",
+  "hostname"
 ];
 
 /** 扫 sys.<字段>：只许出现冻结契约里的字段名（拼错会静默变 undefined，界面上全成 —）。 */
@@ -938,11 +1087,16 @@ item("系统字段名扫描：先自测（拼错必须抓到、写对不误报�
   assertEqual(scanSystemFields(good).length, 0, "扫描器自测：把正确写法误报了");
   return true;
 });
-item("系统字段名扫描：client.js 只用契约里的名字，十个字段也都读了", () => {
-  const src = readFileSync(clientPath, "utf8");
-  const hits = scanSystemFields(src);
+item("系统字段名扫描：client.js 只用契约里的名字，" + SYSTEM_FIELDS.length + " 个字段也都读了", () => {
+  // 只扫真代码：注释里提一句已删字段不算引用
+  const code = stripCommentsAndStrings(readFileSync(clientPath, "utf8"));
+  const hits = scanSystemFields(code);
   assert(hits.length === 0, "用了契约外的字段名：" + hits.join(", "));
-  for (const field of SYSTEM_FIELDS) includes(src, "sys." + field, "客户端没读 system." + field);
+  for (const field of SYSTEM_FIELDS) includes(code, "sys." + field, "客户端没读 system." + field);
+  // 已从契约删掉的字段不许在客户端任何地方复活（不只是 sys. 形式）
+  for (const dead of ["swapTotalMiB", "swapUsedMiB"]) {
+    assert(!code.includes(dead), "契约已删的字段还留在客户端代码里：" + dead);
+  }
   return true;
 });
 /** 从注入的 CSS 里取出 @container dshgp … { … } 整块（按花括号配对，不靠行）。 */
@@ -967,12 +1121,14 @@ item("窄屏样式：注入的 CSS 里系统区有收拢规则", () => {
   includes(injectedCss, "." + SYS_NS + "-sys{", "缺系统区样式");
   includes(injectedCss, "." + SYS_NS + "-sysval{", "缺 -sysval 样式（小字要能换行）");
   includes(injectedCss, "." + SYS_NS + "-meterfill-na{", "缺 na 态样式");
+  includes(injectedCss, "." + SYS_NS + "-sysmeta{", "缺 -sysmeta 样式（已开机 / 用户那一行）");
   const cq = containerBlock(injectedCss);
   assert(cq != null, "没有 @container dshgp 规则");
   // 窄屏：曲线让位、系统区小字收拢、行布局重排
   includes(cq, "." + SYS_NS + "-spark{display:none}", "窄屏没把迷你曲线让位出去");
   includes(cq, "." + SYS_NS + "-sysval{", "窄屏规则里没收拢 -sysval（小字会把标签挤没）");
   includes(cq, "." + SYS_NS + "-sys{", "窄屏规则里没有系统区块");
+  includes(cq, "." + SYS_NS + "-sysmeta{", "窄屏规则里没收拢 -sysmeta（已开机/用户那行要能换行）");
   includes(cq, "." + SYS_NS + "-row{", "窄屏规则里没有行布局");
   const cols = cq.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:\\s*(\\d+)px"));
   assert(cols && Number(cols[1]) >= 24, "窄屏标签列宽度可疑（标签会被挤掉）：" + (cols ? cols[1] + "px" : "没匹配到列定义"));
@@ -1157,6 +1313,62 @@ item("历史缓冲：换卡只清 GPU 序列、保留 __sys（选定行为）", 
   internals.pushHistory(h2, k2, snapshot);
   assertEqual(h2.current[SYS], undefined, "没有 system 却也建了 __sys");
   assertEqual(Object.keys(h2.current).length, 4, "老快照 GPU 序列键数");
+  return true;
+});
+item("fmtUptime 单位来自字典 + uptimeSecondsOf 护栏", () => {
+  // 中文长式 / 英文短式，单位都来自字典。空 lang 与 makeT 同规则（走英文），
+  // 否则会出现「up 3 天 4 小时」这种半中半英的串。
+  assertEqual(internals.fmtUptime(276000), "3d 4h", "缺省 lang（与 makeT 一致走英文）");
+  assertEqual(internals.fmtUptime(276000, ""), "3d 4h", "空 lang（与 makeT 一致走英文）");
+  assertEqual(internals.fmtUptime(276000, "zh"), "3 天 4 小时", "zh");
+  assertEqual(internals.fmtUptime(276000, "zh-CN"), "3 天 4 小时", "zh-CN");
+  assertEqual(internals.fmtUptime(276000, "en-US"), "3d 4h", "en-US");
+  assertEqual(internals.fmtUptime(45120, "en"), "12h 32m", "en 45120s");
+  // 中文一律显式给 zh-CN（空 lang 与 makeT 同规则走英文），英文给 en / en-US
+  assertEqual(internals.fmtUptime(86400, "zh-CN"), "1 天", "86400s");
+  assertEqual(internals.fmtUptime(86400, "en"), "1d", "en 86400s");
+  assertEqual(internals.fmtUptime(90000, "zh-CN"), "1 天 1 小时", "90000s");
+  assertEqual(internals.fmtUptime(90000, "en"), "1d 1h", "en 90000s");
+  assertEqual(internals.fmtUptime(3600, "zh-CN"), "1 小时", "3600s");
+  assertEqual(internals.fmtUptime(3660, "en"), "1h 1m", "en 3660s");
+  assertEqual(internals.fmtUptime(60, "zh-CN"), "1 分", "60s");
+  assertEqual(internals.fmtUptime(60, "en"), "1m", "en 60s");
+  assertEqual(internals.fmtUptime(30, "zh-CN"), "0 分", "30s 按分钟粒度");
+  assertEqual(internals.fmtUptime(0, "zh-CN"), "0 分", "0s");
+  assertEqual(internals.fmtUptime(null), null, "null");
+  assertEqual(internals.fmtUptime(-5), null, "负数");
+  assertEqual(internals.fmtUptime(NaN), null, "NaN");
+  assertEqual(internals.fmtUptime("abc"), null, "非数字");
+  // 证明单位真的来自字典：临时改 en.upDay，输出必须跟着变（改回放在 finally 里）
+  for (const key of ["upDay", "upHour", "upMin", "up", "user", "sysTitle"]) {
+    assert(internals.zh[key] != null && internals.en[key] != null, "字典缺 key：" + key);
+  }
+  const before = internals.en.upDay;
+  let mutated = "";
+  try {
+    internals.en.upDay = "{n} DAYS";
+    mutated = internals.fmtUptime(276000, "en");
+  } finally {
+    internals.en.upDay = before;
+  }
+  assertEqual(mutated, "3 DAYS 4h", "开机时长的单位不是从字典取的（改字典输出不变）");
+  assertEqual(internals.fmtUptime(276000, "en"), "3d 4h", "字典改回后输出没恢复");
+  // uptimeSecondsOf：优先 uptimeS，否则从 bootAtMs 反推；不在 [0, 3650 天] 内一律 null
+  const MAX = internals.MAX_UPTIME_S;
+  const now = 1765000000000;
+  assert(MAX === 3650 * 86400, "可信上限不是 3650 天：" + MAX);
+  assertEqual(internals.uptimeSecondsOf({ uptimeS: 276000, bootAtMs: 1 }, now), 276000, "有 uptimeS 就该优先用它");
+  assertEqual(internals.uptimeSecondsOf({ uptimeS: null, bootAtMs: now - 3 * 86400000 }, now), 259200, "bootAtMs 正常时刻反推");
+  assertEqual(internals.uptimeSecondsOf({ uptimeS: null, bootAtMs: 1 }, now), null, "bootAtMs 是坏值要判不可信");
+  assertEqual(internals.uptimeSecondsOf({ uptimeS: null, bootAtMs: now + 864000000 }, now), null, "bootAtMs 在未来要判不可信");
+  assertEqual(internals.uptimeSecondsOf({ uptimeS: MAX + 1 }, now), null, "uptimeS 超上限要判不可信");
+  assertEqual(internals.uptimeSecondsOf({ uptimeS: -1 }, now), null, "uptimeS 负数要判不可信");
+  assertEqual(internals.uptimeSecondsOf({}, now), null, "两个字段都没有");
+  assertEqual(internals.uptimeSecondsOf({ bootAtMs: now }, null), null, "nowMs 缺失不该瞎算");
+  // 进程表那列改名后没被带坏
+  assertEqual(internals.fmtProcUptime(3192), "53m12s", "fmtProcUptime(3192)");
+  assertEqual(internals.fmtProcUptime(7325), "2h02m", "fmtProcUptime(7325)");
+  assertEqual(internals.fmtProcUptime(null), "—", "fmtProcUptime(null)");
   return true;
 });
 item("mergePrefs 吃垃圾数据回落默认", () => {

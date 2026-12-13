@@ -3,15 +3,17 @@
 装好后，DSH 网页右侧边栏的首页会多一张「GPU 监控」卡片，点开是一张实时刷新的面板：
 每张显卡的利用率、显存、温度、功耗、风扇，加上「谁在占显存」的进程列表。
 
-数据只来自 `nvidia-smi`（外加 `ps` 补进程用户与完整命令行），不需要装额外依赖，
-也不需要 nvitop。没有 NVIDIA 驱动或找不到 `nvidia-smi` 时，面板会显示原因，不会报错弹窗。
+显卡数据只来自 `nvidia-smi`（外加 `ps` 补进程用户与完整命令行），整机数据只来自 Node 内置的
+`node:os`（CPU、内存、开机时长、用户名），都不起额外进程、不需要装额外依赖，也不需要 nvitop。
+Linux/macOS/Windows 走同一份代码。没有 NVIDIA 驱动或找不到 `nvidia-smi` 时，面板会显示原因，不会报错弹窗。
 
 ## 面板里有什么
 
 - 顶部：状态点（绿/黄/红/灰）、暂停/继续、刷新间隔（0.5s/1s/2s/5s/10s）、
   排序（卡号 / 显存 / 利用率）、进程表开关、驱动与 CUDA 版本、最后采样时间。
 - 系统区（在卡片区上方，横跨整行）：整机 CPU 一条总条（**不按核拆分**，小字显示核数与 1/5/15 分钟负载）、
-  内存一条（used/total，小字显示可用内存与交换）。两行都带迷你历史曲线。
+  内存一条（used/total，小字显示可用内存），再加一行 `已开机 3 天 4 小时 · 用户 zhangjun`；
+  悬停可看 `平台 架构 主机名`。两行仪表都带迷你历史曲线。Windows 下没有负载语义就不显示那项。
 - 每张卡一块：利用率、显存 used/total、温度、功耗四行仪表，每行带 nvitop 式迷你历史曲线
   （保留最近 60 个点）。取不到的字段（比如某些卡的风扇、显存温度）显示 `—`。
 - 进程表：PID、用户、显存占用、进程名（悬停看完整命令行）、运行时长，按显存降序，
@@ -118,9 +120,13 @@ git 来源「不列版本」（`installed from Git, which lists no versions`）�
 顶层：`ok` / `backend` / `driver` / `cuda` / `ts` / `system{}` / `gpus[]` / `config{pollMs,showProcesses,allowKill,maxProcesses}`；
 失败时：`ok:false` + `reason` + `ts`（HTTP 仍是 200）。
 
-`system{}` 整机（不拆核，直接读 `/proc`，不起子进程）：`cpuPct`（0..100，由 `/proc/stat` 相邻两次采样差算出）
-`cpuCores` `load1` `load5` `load15` `memTotalMiB` `memUsedMiB`（= total − available）`memAvailMiB`
-`swapTotalMiB`（无交换则为 0）`swapUsedMiB`。这一块读失败时相关字段填 `null`（`cpuCores` 走 `os.cpus()`，不依赖 `/proc`，仍会有值），GPU 部分照常返回。
+`system{}` 整机（不拆核，**只用 Node 内置的 `node:os`，不起子进程、不读平台专有文件**，所以 Linux/macOS/Windows 一份代码）：
+`cpuPct`（0..100，`os.cpus()` 各核 ticks 相邻两次采样差）`cpuCores` `load1` `load5` `load15`
+（Windows 上 `os.loadavg()` 恒为 0，因此这三项在 win32 下置 `null`）`memTotalMiB` `memUsedMiB`（= total − avail）
+`memAvailMiB`（= `os.freemem()`；Linux 上实测等于 `/proc/meminfo` 的 `MemAvailable`）
+`uptimeS` `bootAtMs`（开机时刻）`user`（`os.userInfo().username`）`platform` `arch` `hostname`。
+**没有交换分区字段**：`node:os` 不提供，宁可不显示也不为它留一条平台专用路。
+任一字段读不到就是 `null`；`os.userInfo()` 抛错只让 `user` 变 `null`，不影响其他字段。
 **GPU 整体读取失败（`ok:false`）时也带上 `system`**，界面把系统区画在错误提示之前——驱动出问题时你仍然看得到 CPU 和内存。
 界面缺了 `system`（老快照）也必须能渲染。
 
@@ -139,8 +145,15 @@ node selfcheck.mjs          # 宿主半：真跑 nvidia-smi，验缓存/有界�
 node selfcheck-client.mjs   # 客户端半：验注册参数、静态渲染、纯函数与 URL 前缀
 ```
 
+当前规模：宿主半 **61 项**（含注入假 `sysInfo`+假平台跑 win32 / darwin 两条路径、`/proc` 字面量必须为 0、
+`userInfo()` 抛错只让 `user` 变空）；客户端半 **43 项**（4 项因本机没有 react/react-dom 明确标 SKIP，
+不伪造）。两边都带「防假绿」断言：每个 `*Assertions` 函数必须真被调用，注释掉的调用不算。
+
 ## 已知边界
 
 - 只支持 NVIDIA（走 `nvidia-smi`）。
+- 整机指标只走 `node:os`，因此：**没有交换分区数据**（不提供就不显示，不留平台专用路）；
+  **Windows 上没有负载语义**（`os.loadavg()` 恒为 0，界面直接省略那一段，不显示假的 0）；
+  文案语言由宿主 locale 决定，locale 缺失时整机文案走英文（与其余部分同一开关）。
 - 同一个进程占多张卡时，会在每张卡下各列一行（与 `nvidia-smi` 一致）。
 - 「结束」只发信号，不做进程组批量杀。

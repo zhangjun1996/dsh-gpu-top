@@ -4,17 +4,21 @@ Once installed, the DSH web UI's right sidebar grows a **GPU** card on its start
 Opening it shows a live panel: per-GPU utilization, VRAM, temperature, power and fan,
 plus the processes currently holding VRAM.
 
-Data comes straight from `nvidia-smi` (with `ps` for the process owner and full command
-line). No extra dependencies, and `nvitop` itself is not needed. When no NVIDIA driver or
-no `nvidia-smi` is present, the panel explains why instead of erroring.
+GPU numbers come straight from `nvidia-smi` (with `ps` for the process owner and full command
+line); whole-machine numbers (CPU, memory, uptime, user) come only from Node's built-in `node:os`.
+No extra processes, no extra dependencies, and `nvitop` itself is not needed — the same code path
+covers Linux, macOS and Windows. When no NVIDIA driver or no `nvidia-smi` is present, the panel
+explains why instead of erroring.
 
 ## What the panel shows
 
 - Header: status dot, pause/resume, refresh interval (0.5s/1s/2s/5s/10s), sort order
   (index / VRAM / utilization), process-table toggle, driver + CUDA version, last sample time.
 - System strip (above the cards, full width): one aggregate CPU bar (**not split per core**, with
-  core count and 1/5/15-minute load in the small print) and one memory bar (used/total, with
-  available RAM and swap in the small print). Both rows carry sparklines.
+  core count and 1/5/15-minute load in the small print), one memory bar (used/total, with available
+  RAM), plus a line like `up 3d 4h · user zhangjun`; hovering shows `platform arch hostname`. Both
+  meters carry sparklines. On Windows there is no load-average semantics, so that part is simply
+  omitted.
 - One card per GPU: utilization, VRAM used/total, temperature and power rows, each with an
   nvitop-style sparkline (last 60 samples). Fields the driver reports as `[N/A]` render as `—`.
 - Process table: PID, user, VRAM, process name (hover for the full command line), runtime,
@@ -118,14 +122,17 @@ Top level: `ok` / `backend` / `driver` / `cuda` / `ts` / `system{}` / `gpus[]` /
 `config{pollMs,showProcesses,allowKill,maxProcesses}`; on failure: `ok:false` + `reason` + `ts`
 (the HTTP status stays 200).
 
-`system{}` describes the whole machine (not per core; read straight from `/proc`, no subprocess):
-`cpuPct` (0..100, from the delta between two consecutive `/proc/stat` samples) `cpuCores` `load1`
-`load5` `load15` `memTotalMiB` `memUsedMiB` (= total − available) `memAvailMiB` `swapTotalMiB`
-(0 when there is no swap) `swapUsedMiB`. If part of this block cannot be read those fields are `null`
-(`cpuCores` comes from `os.cpus()`, not `/proc`, so it keeps a value) and the GPU part still returns
-normally. **Failure payloads (`ok:false`) also carry `system`**, and the UI draws the system strip
-above the error note — so CPU and memory stay visible even if the driver is broken. Snapshots with no
-`system` key at all must still render.
+`system{}` describes the whole machine (not per core; **only Node's built-in `node:os`, no subprocess
+and no platform-specific file reads**, so one code path covers Linux/macOS/Windows): `cpuPct`
+(0..100, the delta between two consecutive `os.cpus()` tick samples) `cpuCores` `load1` `load5`
+`load15` (on Windows `os.loadavg()` is always 0, so these three are `null` under win32) `memTotalMiB`
+`memUsedMiB` (= total − avail) `memAvailMiB` (= `os.freemem()`; on Linux this measured identical to
+`MemAvailable` in `/proc/meminfo`) `uptimeS` `bootAtMs` `user` (`os.userInfo().username`) `platform`
+`arch` `hostname`. **There is no swap field**: `node:os` offers none, and we would rather show
+nothing than keep a platform-specific side path. Any unreadable field is `null`; if
+`os.userInfo()` throws only `user` becomes `null`. **Failure payloads (`ok:false`) also carry
+`system`**, and the UI draws the system strip above the error note — so CPU and memory stay visible
+even if the driver is broken. Snapshots with no `system` key at all must still render.
 
 Each entry in `gpus[]`: `index` `name` `uuid` `utilPct` `memUtilPct` `memUsedMiB` `memFreeMiB`
 `memTotalMiB` `tempC` `memTempC` `powerW` `powerLimitW` `fanPct` `clockSm` `clockMaxSm` `pstate`
@@ -144,8 +151,18 @@ node selfcheck.mjs          # host half: real nvidia-smi, cache, bounded exit, k
 node selfcheck-client.mjs   # client half: registration args, static render, pure helpers, URL prefix
 ```
 
+Current size: host half **61 checks** (including an injected fake `sysInfo` + fake platform to walk the
+win32 and darwin paths, a static rule that `/proc` literals must be absent, and `userInfo()` throwing
+so only `user` goes null); client half **43 checks** (4 marked SKIP because this machine has no
+react/react-dom — never faked). Both suites carry anti-fake-green rules: every `*Assertions` function
+must actually be called, and a commented-out call does not count.
+
 ## Known limits
 
 - NVIDIA only (via `nvidia-smi`).
+- Whole-machine metrics use only `node:os`, so: **no swap numbers at all** (nothing to show rather than
+  a platform-specific side path); **Windows has no load-average semantics** (`os.loadavg()` is always
+  0, and the UI omits that part instead of showing a fake 0); the wording follows the host locale, and
+  when the locale is missing the machine block falls back to English (same switch as everything else).
 - A process holding VRAM on several GPUs is listed once per GPU, matching `nvidia-smi`.
 - Kill sends a signal to that single pid only; no process-group termination.

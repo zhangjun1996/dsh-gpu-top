@@ -3,6 +3,7 @@
 // 顺序调用 lib/index.js 注册的路由，逐项断言并打印 PASS/FAIL；任一失败退出码 1。
 import { Readable } from 'node:stream'
 import { readFile } from 'node:fs/promises'
+import * as nodeOs from 'node:os'
 import { apply } from './lib/index.js'
 
 const SNAPSHOT_PATH = '/dsh-gpu-top/snapshot'
@@ -23,6 +24,68 @@ function check(label, ok, detail) {
 /** 非致命提醒（不计入失败）。 */
 function warn(label, detail) {
   console.log(`[WARN] ${label}${detail === undefined ? '' : `  ${detail}`}`)
+}
+
+/**
+ * 造假的平台信息来源（我没法真去跑 win32 / darwin，自检靠它验这些分支）。
+ * 每调一次 cpus()，各核时间片就往前推 busyPerCore + idlePerCore，所以两轮之间的
+ * 占用率恒等于 busyPerCore / (busyPerCore + idlePerCore)，可以手算对数。
+ * broken 里点名的方法会抛错，用来验「读不到就 null」的降级路径。
+ */
+function makeFakeOs(options) {
+  const broken = new Set(options.broken ?? [])
+  const guard = key => {
+    if (broken.has(key)) throw new Error(`模拟：os.${key}() 在这里读不到`)
+  }
+  let step = 0
+  return {
+    cpus() {
+      guard('cpus')
+      step += 1
+      return Array.from({ length: options.cores }, () => ({
+        model: 'fake-cpu',
+        times: {
+          user: 1000 + options.busyPerCore * step,
+          nice: 0,
+          sys: 500,
+          idle: 8000 + options.idlePerCore * step,
+          irq: 0
+        }
+      }))
+    },
+    loadavg() {
+      guard('loadavg')
+      return options.load.slice()
+    },
+    totalmem() {
+      guard('totalmem')
+      return options.totalBytes
+    },
+    freemem() {
+      guard('freemem')
+      return options.freeBytes
+    },
+    uptime() {
+      guard('uptime')
+      return options.up
+    },
+    userInfo() {
+      guard('userInfo')
+      return { username: options.username }
+    },
+    arch() {
+      guard('arch')
+      return options.machineArch
+    },
+    hostname() {
+      guard('hostname')
+      return options.hostName
+    },
+    platform() {
+      guard('platform')
+      return options.platformName
+    }
+  }
 }
 
 /**
@@ -448,11 +511,11 @@ async function main() {
   check('8.6 整场自检从头到尾没有对任何真实进程发过信号', killCalls.length === 0,
     killCalls.length === 0 ? '尝试 kill 次数 0' : killCalls.map(c => `${String(c.pid)}/${String(c.signal)}`).join(','))
 
-  // ---- 9. 系统指标：CPU 总量 / 核心数 / 负载 / 内存 / swap ------------------
+  // ---- 9. 系统区：全部走 node:os，三家平台同一个口径 ------------------------
   const sysH = makeHarness(undefined)
   const sysPayload = JSON.parse((await sysH.call(SNAPSHOT_PATH, { method: 'GET' })).body)
   const sys = sysPayload.system
-  check('9.1 payload.system 是对象；cpuPct 是 0..100 的有限数字；cpuCores 是正整数',
+  check('9.1 system 是对象；cpuPct 是 0..100 的有限数字；cpuCores 是正整数',
     sys !== null && typeof sys === 'object' && !Array.isArray(sys)
       && typeof sys.cpuPct === 'number' && Number.isFinite(sys.cpuPct) && sys.cpuPct >= 0 && sys.cpuPct <= 100
       && Number.isInteger(sys.cpuCores) && sys.cpuCores > 0,
@@ -462,73 +525,154 @@ async function main() {
     && typeof sys?.memAvailMiB === 'number' && sys.memAvailMiB > 0
     && typeof sys?.memUsedMiB === 'number' && sys.memUsedMiB >= 0 && sys.memUsedMiB <= sys.memTotalMiB
     && Math.abs(sys.memUsedMiB - (sys.memTotalMiB - sys.memAvailMiB)) <= 1
-  check('9.2 内存三项合理：total>0、avail>0、0<=used<=total 且 used≈total-avail（误差 ≤1）',
+  check('9.2 内存三项：total>0、avail>0、0<=used<=total 且 used=total-avail（误差 ≤1）',
     memOk,
-    `total=${String(sys?.memTotalMiB)} used=${String(sys?.memUsedMiB)} avail=${String(sys?.memAvailMiB)} MiB`)
-  const swapOk =
-    typeof sys?.swapTotalMiB === 'number' && Number.isFinite(sys.swapTotalMiB) && sys.swapTotalMiB >= 0
-    && typeof sys?.swapUsedMiB === 'number' && Number.isFinite(sys.swapUsedMiB) && sys.swapUsedMiB >= 0
-    && sys.swapUsedMiB <= sys.swapTotalMiB
+    `total=${String(sys?.memTotalMiB)} avail=${String(sys?.memAvailMiB)} used=${String(sys?.memUsedMiB)} MiB`)
   const loadOk = ['load1', 'load5', 'load15'].every(k => typeof sys?.[k] === 'number' && Number.isFinite(sys[k]) && sys[k] >= 0)
-  check('9.3 swap 是数字且 used<=total；load1/5/15 是数字且 >=0', swapOk && loadOk,
-    `swap=${String(sys?.swapUsedMiB)}/${String(sys?.swapTotalMiB)} load=${String(sys?.load1)}/${String(sys?.load5)}/${String(sys?.load15)}`)
+  check('9.3 load1/5/15 是数字且 >=0（Linux 上 os.loadavg 有值）', loadOk,
+    `load=${String(sys?.load1)}/${String(sys?.load5)}/${String(sys?.load15)}`)
   const badSystem = findBadValues(sys ?? null, 'system')
   check('9.4 system 里不出现 NaN / Infinity / undefined', badSystem.length === 0, badSystem.slice(0, 4).join(' | '))
+  check('9.5 system 里没有 swapTotalMiB / swapUsedMiB 这两个键（契约已删，不是留 null）',
+    sys !== null && !('swapTotalMiB' in sys) && !('swapUsedMiB' in sys),
+    `实际键：${Object.keys(sys ?? {}).join(',')}`)
 
   const pctFirst = sys.cpuPct
   const tsFirst = sysPayload.ts
   await new Promise(resolve => setTimeout(resolve, 800))
   const sysPayload2 = JSON.parse((await sysH.call(SNAPSHOT_PATH, { method: 'GET' })).body)
-  check('9.5 缓存过期后重新采集（ts 变了），两次 cpuPct 都是有限数字',
-    sysPayload2.ts !== tsFirst
-      && Number.isFinite(pctFirst)
-      && Number.isFinite(sysPayload2.system?.cpuPct),
+  check('9.6 缓存过期后重新采集（ts 变了），两次 cpuPct 都是有限数字',
+    sysPayload2.ts !== tsFirst && Number.isFinite(pctFirst) && Number.isFinite(sysPayload2.system?.cpuPct),
     `第一次 ${String(pctFirst)}%，第二次 ${String(sysPayload2.system?.cpuPct)}%`)
 
-  // 容错：注入一个「读 /proc 就抛错」的读取函数，GPU 必须照常，system 留空。
-  const brokenProc = makeHarness({ readProc: async () => { throw new Error('模拟：/proc 读不到') } })
-  const procFailBody = JSON.parse((await brokenProc.call(SNAPSHOT_PATH, { method: 'GET' })).body)
-  const procFields = ['cpuPct', 'load1', 'load5', 'load15', 'memTotalMiB', 'memUsedMiB', 'memAvailMiB', 'swapTotalMiB', 'swapUsedMiB']
-  check('9.6 /proc 读不到 → ok 仍 true、GPU 照常 4 张、system 里来自 /proc 的字段全 null',
-    procFailBody.ok === true && (procFailBody.gpus ?? []).length === 4
-      && procFields.every(field => procFailBody.system?.[field] === null),
-    `gpus=${String((procFailBody.gpus ?? []).length)} 张，system=${JSON.stringify(procFailBody.system ?? {})}`)
-  check('9.6b 核心数不靠 /proc（走 os.cpus()），读 /proc 失败时也仍然有值',
-    Number.isInteger(procFailBody.system?.cpuCores) && procFailBody.system.cpuCores > 0,
-    `cpuCores=${String(procFailBody.system?.cpuCores)}`)
+  // 9.7 新增字段跟第三方口径对数：这里由自检脚本自己读 /proc 当尺子（插件代码不读）。
+  const uptimeText = await readFile('/proc/uptime', 'utf8')
+  const procUptimeS = Math.round(Number(uptimeText.trim().split(/\s+/)[0]))
+  const meminfoText = await readFile('/proc/meminfo', 'utf8')
+  const meminfoField = key => {
+    const m = new RegExp(String.raw`^${key}:\s+(\d+)\s*kB`, 'm').exec(meminfoText)
+    return m === null ? null : Math.round(Number(m[1]) / 1024)
+  }
+  const procMemTotal = meminfoField('MemTotal')
+  const procMemAvail = meminfoField('MemAvailable')
+  const realUser = nodeOs.userInfo().username
+  const bootDrift = Math.abs((sys?.bootAtMs ?? 0) - (Date.now() - (sys?.uptimeS ?? 0) * 1000))
+  check('9.7a uptimeS 与 /proc/uptime 对数（差 ≤2 秒）；bootAtMs=now-uptimeS*1000（±2000ms）',
+    typeof sys?.uptimeS === 'number' && sys.uptimeS > 0
+      && Math.abs(sys.uptimeS - procUptimeS) <= 2
+      && typeof sys?.bootAtMs === 'number' && bootDrift <= 2000,
+    `uptimeS=${String(sys?.uptimeS)} vs ${String(procUptimeS)}（秒），bootAtMs 偏差 ${String(bootDrift)}ms`)
+  check('9.7b user / platform / arch / hostname 与 node:os 一致且非空',
+    sys?.user === realUser && typeof sys?.user === 'string' && sys.user !== ''
+      && sys?.platform === nodeOs.platform()
+      && sys?.arch === nodeOs.arch()
+      && sys?.hostname === nodeOs.hostname(),
+    `user=${String(sys?.user)} platform=${String(sys?.platform)} arch=${String(sys?.arch)} hostname=${String(sys?.hostname)}`)
+  check('9.7c 内存两项与 /proc/meminfo 对数（±64 MiB，来源不同允许差）',
+    procMemTotal !== null && procMemAvail !== null
+      && Math.abs((sys?.memTotalMiB ?? 0) - procMemTotal) <= 64
+      && Math.abs((sys?.memAvailMiB ?? 0) - procMemAvail) <= 64,
+    `total ${String(sys?.memTotalMiB)} vs ${String(procMemTotal)}，avail ${String(sys?.memAvailMiB)} vs ${String(procMemAvail)} MiB`)
+
+  // 9.8 平台信息来源整个坏掉：GPU 照常，系统字段 null，且只提醒一次、文案不提 /proc。
+  const brokenOs = makeFakeOs({
+    platformName: 'linux', cores: 8, busyPerCore: 40, idlePerCore: 60,
+    totalBytes: 16 * 1024 * 1024 * 1024, freeBytes: 6 * 1024 * 1024 * 1024,
+    up: 12345.6, username: 'nobody', machineArch: 'x64', hostName: 'box', load: [1, 1, 1],
+    broken: ['cpus', 'loadavg', 'totalmem', 'freemem', 'uptime', 'userInfo', 'arch', 'hostname', 'platform']
+  })
+  const brokenH = makeHarness({ sysInfo: brokenOs, platform: 'linux' })
+  const brokenSysBody = JSON.parse((await brokenH.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  const nullOnBroken = ['cpuPct', 'cpuCores', 'load1', 'load5', 'load15', 'memTotalMiB', 'memAvailMiB',
+    'memUsedMiB', 'uptimeS', 'bootAtMs', 'user', 'arch', 'hostname']
+  check('9.8 平台信息全读不到 → ok 仍 true、GPU 照常 4 张、系统字段全 null（platform 用注入值）',
+    brokenSysBody.ok === true && (brokenSysBody.gpus ?? []).length === 4
+      && nullOnBroken.every(field => brokenSysBody.system?.[field] === null)
+      && brokenSysBody.system?.platform === 'linux',
+    `gpus=${String((brokenSysBody.gpus ?? []).length)} 张 system=${JSON.stringify(brokenSysBody.system ?? {})}`)
   await new Promise(resolve => setTimeout(resolve, 800))
-  await brokenProc.call(SNAPSHOT_PATH, { method: 'GET' })
-  const sysWarns = brokenProc.logs.warn.filter(msg => msg.includes('系统指标'))
-  check('9.7 连采两次也只提醒一次（每秒轮询不会把日志刷满）', sysWarns.length === 1,
+  await brokenH.call(SNAPSHOT_PATH, { method: 'GET' })
+  const sysWarns = brokenH.logs.warn.filter(msg => msg.includes('系统指标'))
+  check('9.9 连采两次也只提醒一次，且提醒文案里不再出现 /proc 字样',
+    sysWarns.length === 1 && sysWarns.every(msg => !msg.includes('/proc')),
     `提醒 ${String(sysWarns.length)} 次${sysWarns.length > 0 ? `：${sysWarns[0]}` : ''}`)
 
-  // 回落路径：缺 MemAvailable 的老内核，用 Free+Buffers+Cached+SReclaimable 顶上。
-  const fakeMeminfo = async path => {
-    if (String(path).endsWith('/meminfo')) {
-      return [
-        'MemTotal:        1024000 kB',
-        'MemFree:          200000 kB',
-        'Buffers:           50000 kB',
-        'Cached:           300000 kB',
-        'SReclaimable:     100000 kB',
-        'SwapTotal:        512000 kB',
-        'SwapFree:         512000 kB',
-        ''
-      ].join('\n')
-    }
-    return readFile(path, 'utf8')
+  // 9.10 假 win32：负载必须是 null（那台系统上这个接口恒给 0），其它照常。
+  const win32Os = makeFakeOs({
+    platformName: 'win32', cores: 8, busyPerCore: 40, idlePerCore: 60,
+    totalBytes: 16 * 1024 * 1024 * 1024, freeBytes: 6 * 1024 * 1024 * 1024,
+    up: 12345.6, username: 'winner', machineArch: 'x64', hostName: 'DESKTOP-FAKE',
+    load: [0, 0, 0]
+  })
+  const winH = makeHarness({ sysInfo: win32Os, platform: 'win32' })
+  const winBody = JSON.parse((await winH.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  const winSys = winBody.system ?? {}
+  const expectWinPct = Math.round((40 / (40 + 60)) * 100 * 10) / 10
+  check('9.10 假 win32：load1/5/15 全 null（不是 0）',
+    winSys.load1 === null && winSys.load5 === null && winSys.load15 === null,
+    `load=${String(winSys.load1)}/${String(winSys.load5)}/${String(winSys.load15)}`)
+  check('9.10b 假 win32：内存来自假的 totalmem/freemem，算式正确',
+    winSys.memTotalMiB === 16384 && winSys.memAvailMiB === 6144 && winSys.memUsedMiB === 10240,
+    `total=${String(winSys.memTotalMiB)} avail=${String(winSys.memAvailMiB)} used=${String(winSys.memUsedMiB)}`)
+  check('9.10c 假 win32：cpuPct 等于手算的两轮差值（40/100 → 40.0%）、cpuCores=8',
+    winSys.cpuPct === expectWinPct && winSys.cpuCores === 8,
+    `cpuPct=${String(winSys.cpuPct)}%（手算 ${String(expectWinPct)}%）cpuCores=${String(winSys.cpuCores)}`)
+  check('9.10d 假 win32：uptimeS/bootAtMs/user/arch/hostname 正常，platform=win32，无 swap 键',
+    winSys.uptimeS === 12346 && Math.abs(winSys.bootAtMs - (Date.now() - 12346 * 1000)) <= 2000
+      && winSys.user === 'winner' && winSys.arch === 'x64' && winSys.hostname === 'DESKTOP-FAKE'
+      && winSys.platform === 'win32' && !('swapTotalMiB' in winSys) && !('swapUsedMiB' in winSys),
+    JSON.stringify(winSys))
+
+  // 9.11 假 darwin：负载有值、内存走 os.*、架构 arm64。
+  const darwinOs = makeFakeOs({
+    platformName: 'darwin', cores: 10, busyPerCore: 25, idlePerCore: 75,
+    totalBytes: 32 * 1024 * 1024 * 1024, freeBytes: 8 * 1024 * 1024 * 1024,
+    up: 600, username: 'macuser', machineArch: 'arm64', hostName: 'Mac-Pro',
+    load: [3.5, 2.5, 1.5]
+  })
+  const macH = makeHarness({ sysInfo: darwinOs, platform: 'darwin' })
+  const macBody = JSON.parse((await macH.call(SNAPSHOT_PATH, { method: 'GET' })).body)
+  const macSys = macBody.system ?? {}
+  const expectMacPct = Math.round((25 / (25 + 75)) * 100 * 10) / 10
+  check('9.11 假 darwin：load 有值、内存来自 os.*、cpuPct 手算 25.0%、platform/arch 正确',
+    macSys.load1 === 3.5 && macSys.load5 === 2.5 && macSys.load15 === 1.5
+      && macSys.memTotalMiB === 32768 && macSys.memAvailMiB === 8192 && macSys.memUsedMiB === 24576
+      && macSys.cpuPct === expectMacPct && macSys.cpuCores === 10
+      && macSys.platform === 'darwin' && macSys.arch === 'arm64' && macSys.hostname === 'Mac-Pro'
+      && !('swapTotalMiB' in macSys) && !('swapUsedMiB' in macSys),
+    JSON.stringify(macSys))
+
+  // 9.12 userInfo() 抛错（有些容器里就这样）：user null，其余照常。
+  const noUserOs = makeFakeOs({
+    platformName: 'linux', cores: 4, busyPerCore: 10, idlePerCore: 90,
+    totalBytes: 4 * 1024 * 1024 * 1024, freeBytes: 2 * 1024 * 1024 * 1024,
+    up: 42, username: 'never', machineArch: 'x64', hostName: 'container', load: [0.5, 0.4, 0.3],
+    broken: ['userInfo']
+  })
+  const noUserH = makeHarness({ sysInfo: noUserOs, platform: 'linux' })
+  const noUserSys = JSON.parse((await noUserH.call(SNAPSHOT_PATH, { method: 'GET' })).body).system ?? {}
+  check('9.12 userInfo() 抛错 → user 为 null，其余字段照常且有值',
+    noUserSys.user === null && noUserSys.cpuCores === 4 && noUserSys.memTotalMiB === 4096
+      && noUserSys.uptimeS === 42 && noUserSys.hostname === 'container' && noUserSys.load1 === 0.5,
+    JSON.stringify(noUserSys))
+
+  // 9.13 全局静态检查：插件代码里彻底不再出现 /proc 读取，也没有 readProc 注入点。
+  const libText = await readFile(new URL('./lib/index.js', import.meta.url), 'utf8')
+  const staticScan = {
+    "'/proc 之类的路径字面量": (libText.match(/['"`]\/proc/g) ?? []).length,
+    'readProc 注入点': (libText.match(/readProc/g) ?? []).length,
+    "node:fs 导入（连文件系统都不碰）": (libText.match(/node:fs/g) ?? []).length,
+    'readFileSync / openSync': (libText.match(/readFileSync|openSync/g) ?? []).length,
+    '/proc 字样（含注释）': (libText.match(/\/proc/g) ?? []).length
   }
-  const fallback = makeHarness({ readProc: fakeMeminfo })
-  const fbBody = JSON.parse((await fallback.call(SNAPSHOT_PATH, { method: 'GET' })).body)
-  const expectAvail = Math.round((200000 + 50000 + 300000 + 100000) / 1024)
-  const expectTotal = Math.round(1024000 / 1024)
-  check('9.8 缺 MemAvailable 时回落到 Free+Buffers+Cached+SReclaimable',
-    fbBody.system?.memAvailMiB === expectAvail
-      && fbBody.system?.memTotalMiB === expectTotal
-      && fbBody.system?.memUsedMiB === expectTotal - expectAvail
-      && fbBody.system?.swapTotalMiB === Math.round(512000 / 1024)
-      && fbBody.system?.swapUsedMiB === 0,
-    `avail=${String(fbBody.system?.memAvailMiB)}（期望 ${String(expectAvail)}）used=${String(fbBody.system?.memUsedMiB)} swap=${String(fbBody.system?.swapUsedMiB)}/${String(fbBody.system?.swapTotalMiB)}`)
+  const dirty = Object.entries(staticScan).filter(([, count]) => count !== 0)
+  check('9.13 静态扫描：lib/index.js 里没有 /proc 字面量、没有 readProc、也没有任何文件系统导入',
+    dirty.length === 0,
+    dirty.length === 0 ? '全部 0 处' : dirty.map(([k, v]) => `${k} ${String(v)} 处`).join('，'))
+  check('9.13b 唯一被允许的子进程只有 nvidia-smi 那条 execFile（系统区不起进程）',
+    (libText.match(/node:child_process/g) ?? []).length === 1
+      && (libText.match(/execFile\(/g) ?? []).length === 1,
+    `node:child_process ${(libText.match(/node:child_process/g) ?? []).length} 处，execFile( ${(libText.match(/execFile\(/g) ?? []).length} 处）`)
 
   // ---- 10. GPU 失败时也要带上 system（客户端先画系统区再画错误提示）--------
   // (a) 只有 nvidia-smi 坏：system 必须是真数据。
@@ -539,22 +683,29 @@ async function main() {
     gpuFailBody.ok === false && Array.isArray(gpuFailBody.gpus) && gpuFailBody.gpus.length === 0
       && keyOrder === 'ok,backend,driver,cuda,ts,gpus,system,config',
     `keys=${keyOrder} reason=${String(gpuFailBody.reason)}`)
-  check('10.2 GPU 失败时 system 仍是真数据：memTotalMiB>0、cpuPct 是 0..100 的有限数',
-    gpuFailBody.system !== null && typeof gpuFailBody.system === 'object'
-      && typeof gpuFailBody.system.memTotalMiB === 'number' && gpuFailBody.system.memTotalMiB > 0
-      && typeof gpuFailBody.system.cpuPct === 'number' && Number.isFinite(gpuFailBody.system.cpuPct)
-      && gpuFailBody.system.cpuPct >= 0 && gpuFailBody.system.cpuPct <= 100,
-    `system=${JSON.stringify(gpuFailBody.system ?? {})}`)
-  // (b) GPU 和 /proc 一起坏：系统区降级成 null，但绝不刷屏。
+  const failSys = gpuFailBody.system ?? {}
+  check('10.2 GPU 失败时 system 仍是真数据：memTotalMiB>0、cpuPct 在 0..100、user/hostname 非空',
+    typeof failSys.memTotalMiB === 'number' && failSys.memTotalMiB > 0
+      && typeof failSys.cpuPct === 'number' && Number.isFinite(failSys.cpuPct) && failSys.cpuPct >= 0 && failSys.cpuPct <= 100
+      && typeof failSys.user === 'string' && failSys.user !== ''
+      && typeof failSys.hostname === 'string' && failSys.hostname !== '',
+    JSON.stringify(failSys))
+  // (b) GPU 和平台信息一起坏：系统区降级成 null，但绝不刷屏。
   const bothFail = makeHarness({
     nvidiaSmiPath: '/nonexistent/nvidia-smi-xyz',
-    readProc: async () => { throw new Error('模拟：/proc 读不到') }
+    sysInfo: makeFakeOs({
+      platformName: 'linux', cores: 8, busyPerCore: 40, idlePerCore: 60,
+      totalBytes: 16 * 1024 * 1024 * 1024, freeBytes: 6 * 1024 * 1024 * 1024,
+      up: 100, username: 'nobody', machineArch: 'x64', hostName: 'box', load: [1, 1, 1],
+      broken: ['cpus', 'loadavg', 'totalmem', 'freemem', 'uptime', 'userInfo', 'arch', 'hostname']
+    }),
+    platform: 'linux'
   })
   const bothBody = JSON.parse((await bothFail.call(SNAPSHOT_PATH, { method: 'GET' })).body)
-  check('10.3 GPU + /proc 双失败 → ok:false、/proc 来源字段全 null、cpuCores 仍是正整数',
+  check('10.3 GPU + 平台信息双失败 → ok:false、系统字段全 null、platform 仍是注入值',
     bothBody.ok === false
-      && procFields.every(field => bothBody.system?.[field] === null)
-      && Number.isInteger(bothBody.system?.cpuCores) && bothBody.system.cpuCores > 0,
+      && nullOnBroken.every(field => bothBody.system?.[field] === null)
+      && bothBody.system?.platform === 'linux',
     `system=${JSON.stringify(bothBody.system ?? {})}`)
   await new Promise(resolve => setTimeout(resolve, 800))
   const cooldownStart = Date.now()
@@ -565,10 +716,12 @@ async function main() {
       && bothBody2.system !== undefined && cooldownMs < 600,
     `耗时 ${String(cooldownMs)}ms`)
   const bothWarns = bothFail.logs.warn
-  check('10.5 双失败连采两次也不刷日志（系统指标只提醒一次，总共不超过两条）',
-    bothWarns.filter(msg => msg.includes('系统指标')).length === 1 && bothWarns.length <= 2,
-    `warn 共 ${String(bothWarns.length)} 条：${bothWarns.map(m => m.split('：')[0]).join(' | ')}`)
-  console.log(`[INFO] 失败路径实测：首次（要 fork 一次试 nvidia-smi）+ 冷却期内再采（只读 /proc）= ${String(cooldownMs)}ms`)
+  check('10.5 双失败连采两次也不刷日志（GPU 一条 + 系统指标一条，各只一次）',
+    bothWarns.filter(msg => msg.includes('系统指标')).length === 1
+      && !bothWarns.some(msg => msg.includes('/proc'))
+      && bothWarns.length <= 2,
+    `warn 共 ${String(bothWarns.length)} 条：${bothWarns.map(m => m.slice(0, 46)).join(' | ')}`)
+  console.log(`[INFO] 失败路径实测：冷却期内再采（不 fork，只采系统区）= ${String(cooldownMs)}ms`)
 
   // ---- 汇总 ---------------------------------------------------------------
   console.log('')
