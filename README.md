@@ -32,6 +32,13 @@ collection (700 ms host-side cache with single-flight).
 
 ## Install (pick exactly one)
 
+Supported dsh versions: `>=0.2.2-rc.5 <0.4.0-0` (declared in `package.json` under `engines.dsh`, so an
+incompatible runtime skips the bundle instead of half-running it). The login gate on the two routes
+follows the runtime: on 0.2.x the plugin calls `connection.requestRejection(req)` itself to check
+Host/Origin and the login session; **on 0.3.x that method no longer exists**, so the plugin registers
+the routes with `auth: "required"` and the platform performs the check (it defaults to `required`
+anyway). On a profile that offers neither, both routes answer "refused" rather than running unguarded.
+
 **A — manual mount, no pnpm** (what this machine uses):
 
 ```

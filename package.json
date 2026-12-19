@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpu-top",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DSH 侧边栏里的 GPU 监控页签（nvitop 风格）：实时利用率、显存、温度、功耗、风扇与占显存的进程列表（nvidia-smi）。 · An nvitop-style GPU monitor tab in the DSH sidebar: live utilization, VRAM, temperature, power, fan and the processes holding VRAM (nvidia-smi).",
   "type": "module",
   "main": "lib/index.js",
@@ -51,6 +51,7 @@
     "url": "https://github.com/zhangjun1996/dsh-gpu-top/issues"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.2.2-rc.5 <0.4.0-0"
   }
 }

@@ -100,6 +100,14 @@ function makeFakeOs(options) {
  * @param options.withConnection false 时没有 connection 服务（用来验证少了闸门
  *        服务就不会注册路由，等于默认关死）。
  * @param options.rejection 假闸门的返回值：undefined 放行；401 / 403 拒绝。
+ * @param options.connection 换掉整个假 connection（造 0.3.x：只有 admit /
+ *        authentication.authenticate，没有 requestRejection）。给了它就完全
+ *        顶掉默认那个带 requestRejection 的 0.2.x 形状。
+ * @param options.peer 派发 handler 时的第三个参数。0.3.0-rc.4 的 webServer 在
+ *        auth:"required" 放行时一定把已登录 Peer 传进来（dsh-host-webserver 0.3.0-rc.4
+ *        lib/index.js:509），0.2.2-rc.5 的调用点是 responder.handler(req, res)
+ *        （同一包 0.2.2-rc.5 的 lib/index.js:471），所以这个参数正是「平台已经做过
+ *        登录校验」的信号；不给就是 undefined（老 profile）。
  */
 function makeHarness(config, options = {}) {
   const routes = new Map()
@@ -108,18 +116,23 @@ function makeHarness(config, options = {}) {
       if (typeof route?.path !== 'string' || typeof route?.handler !== 'function') {
         throw new Error('route 缺少 path 或 handler')
       }
+      // 两版 webServer 在这一点上行为一致：register 只把路由对象原样存进路由表，
+      // 未知字段（0.2.2-rc.5 时代的 auth）既不校验也不报错，派发只读 kind / path /
+      // handler / resource。11.4 会拿真的 0.2.2-rc.5 包实测这一条。
       routes.set(route.path, route)
       return () => routes.delete(route.path)
     }
   }
   /** 假闸门：记录每一次被问到的请求，返回值按 options.rejection。 */
   const fenceCalls = []
-  const fakeConnection = {
-    requestRejection(request) {
-      fenceCalls.push({ headers: request?.headers, method: request?.method })
-      return options.rejection
-    }
-  }
+  const fakeConnection = options.connection !== undefined
+    ? options.connection
+    : {
+        requestRejection(request) {
+          fenceCalls.push({ headers: request?.headers, method: request?.method })
+          return options.rejection
+        }
+      }
   const services = {}
   if (options.withWebServer !== false) services.webServer = fakeWebServer
   if (options.withConnection !== false) services.connection = fakeConnection
@@ -193,7 +206,9 @@ function makeHarness(config, options = {}) {
           if (chunk !== undefined && chunk !== null) this.body += String(chunk)
         }
       }
-      await withTimeout(Promise.resolve().then(() => route.handler(req, res)), timeoutMs)
+      // 第三个参数模拟 0.3.x 派发传进来的已登录 Peer（options.peer 不给就是 undefined，
+      // 与 0.2.2-rc.5 的 handler(req, res) 一致）。
+      await withTimeout(Promise.resolve().then(() => route.handler(req, res, options.peer)), timeoutMs)
       return res
     }
   }
@@ -548,13 +563,15 @@ async function main() {
   // 9.7 新增字段跟第三方口径对数：这里由自检脚本自己读 /proc 当尺子（插件代码不读）。
   const uptimeText = await readFile('/proc/uptime', 'utf8')
   const procUptimeS = Math.round(Number(uptimeText.trim().split(/\s+/)[0]))
-  const meminfoText = await readFile('/proc/meminfo', 'utf8')
-  const meminfoField = key => {
-    const m = new RegExp(String.raw`^${key}:\s+(\d+)\s*kB`, 'm').exec(meminfoText)
-    return m === null ? null : Math.round(Number(m[1]) / 1024)
+  /** 读一次 /proc/meminfo 里的两项（MiB）。9.7c 要连读两次做夹逼，所以提成函数。 */
+  const readMeminfo = async () => {
+    const text = await readFile('/proc/meminfo', 'utf8')
+    const field = key => {
+      const m = new RegExp(String.raw`^${key}:\s+(\d+)\s*kB`, 'm').exec(text)
+      return m === null ? null : Math.round(Number(m[1]) / 1024)
+    }
+    return { total: field('MemTotal'), avail: field('MemAvailable') }
   }
-  const procMemTotal = meminfoField('MemTotal')
-  const procMemAvail = meminfoField('MemAvailable')
   const realUser = nodeOs.userInfo().username
   const bootDrift = Math.abs((sys?.bootAtMs ?? 0) - (Date.now() - (sys?.uptimeS ?? 0) * 1000))
   check('9.7a uptimeS 与 /proc/uptime 对数（差 ≤2 秒）；bootAtMs=now-uptimeS*1000（±2000ms）',
@@ -568,11 +585,22 @@ async function main() {
       && sys?.arch === nodeOs.arch()
       && sys?.hostname === nodeOs.hostname(),
     `user=${String(sys?.user)} platform=${String(sys?.platform)} arch=${String(sys?.arch)} hostname=${String(sys?.hostname)}`)
-  check('9.7c 内存两项与 /proc/meminfo 对数（±64 MiB，来源不同允许差）',
-    procMemTotal !== null && procMemAvail !== null
-      && Math.abs((sys?.memTotalMiB ?? 0) - procMemTotal) <= 64
-      && Math.abs((sys?.memAvailMiB ?? 0) - procMemAvail) <= 64,
-    `total ${String(sys?.memTotalMiB)} vs ${String(procMemTotal)}，avail ${String(sys?.memAvailMiB)} vs ${String(procMemAvail)} MiB`)
+  // 9.7c 内存对数改成「夹逼」：现采一次快照，紧挨着它前后各读一次 /proc/meminfo，
+  // 插件那份读数必须跟其中至少一次对得上（±64 MiB）。
+  // 为什么要改这条断言的写法（放宽容差 = 0，仍是 ±64 MiB）：原来拿第 9 节开头那次
+  // 快照去对几百毫秒之后才读的 /proc，而这台机器上 MemAvailable 一秒就能飘 100 MiB
+  // 以上，会假红（实测：183511 vs 183403，差 108 MiB）。把尺子挪到同一时刻之后
+  // 断言只变严不变松：插件读数必须落在采样窗口内。
+  const memBefore = await readMeminfo()
+  const freshSys = JSON.parse((await sysH.call(SNAPSHOT_PATH, { method: 'GET' }, 6000)).body).system ?? {}
+  const memAfter = await readMeminfo()
+  const memDiff = (a, b) => (a === null || b === null ? Number.POSITIVE_INFINITY : Math.abs(a - b))
+  const totalDrift = Math.min(memDiff(freshSys.memTotalMiB, memBefore.total), memDiff(freshSys.memTotalMiB, memAfter.total))
+  const availDrift = Math.min(memDiff(freshSys.memAvailMiB, memBefore.avail), memDiff(freshSys.memAvailMiB, memAfter.avail))
+  check('9.7c 内存两项与 /proc/meminfo 对数（夹逼：与采样窗口两侧读数至少一边 ±64 MiB）',
+    memBefore.total !== null && memBefore.avail !== null && memAfter.total !== null && memAfter.avail !== null
+      && totalDrift <= 64 && availDrift <= 64,
+    `total ${String(freshSys.memTotalMiB)} vs ${String(memBefore.total)}/${String(memAfter.total)}，avail ${String(freshSys.memAvailMiB)} vs ${String(memBefore.avail)}/${String(memAfter.avail)} MiB（最大偏差 total ${String(totalDrift)}、avail ${String(availDrift)}）`)
 
   // 9.8 平台信息来源整个坏掉：GPU 照常，系统字段 null，且只提醒一次、文案不提 /proc。
   const brokenOs = makeFakeOs({
@@ -722,6 +750,148 @@ async function main() {
       && bothWarns.length <= 2,
     `warn 共 ${String(bothWarns.length)} 条：${bothWarns.map(m => m.slice(0, 46)).join(' | ')}`)
   console.log(`[INFO] 失败路径实测：冷却期内再采（不 fork，只采系统区）= ${String(cooldownMs)}ms`)
+
+  // ---- 11. 三级闸门：0.3.x 平台登录校验 / 0.2.x 自建 fence / 两者都没有 ----
+  // 为什么要有这一段：0.3.0-rc.4 的 connection 服务里已经没有 requestRejection
+  // （实测 0.3.0-rc.4 的 dsh-client-connection/lib/index.js 全文件 0 处命中；
+  // 0.2.2-rc.5 的同一个文件在 :737 还有），登录校验改由 webServer 的 auth 规则做
+  // （0.3.0-rc.4 dsh-host-webserver：authPolicy 缺省 required 在 :653-655，
+  // required 且无 peer 直接拒成 503 在 :666-669，放行才 handler(req,res,peer) 在 :509）。
+  // 正向（新口径生效）和反向（老口径没被丢掉）两头都要钉住。
+
+  const fakePeer03 = { id: 'fake-peer-03', kind: 'browser' }
+  /** 0.3.0-rc.4 实况形状的假 connection：只有 admit / authentication，没有 requestRejection。 */
+  const conn03 = {
+    admit: () => ({ peer: fakePeer03 }),
+    authentication: {
+      register: () => () => {},
+      authenticate: () => ({ kind: 'allow', peer: fakePeer03 })
+    }
+  }
+  check('11.0 假 0.3.x connection 确实没有 requestRejection（先钉住夹具本身）',
+    typeof conn03.requestRejection !== 'function'
+      && typeof conn03.admit === 'function'
+      && typeof conn03.authentication?.authenticate === 'function',
+    `admit=${String(typeof conn03.admit)} authentication.authenticate=${String(typeof conn03.authentication?.authenticate)} requestRejection=${String(typeof conn03.requestRejection)}`)
+
+  // 11.1 假 0.3.x：没有 requestRejection，登录校验交给平台（auth: "required"）。
+  const h03 = makeHarness(undefined, { connection: conn03, peer: fakePeer03 })
+  const snap03 = h03.routes.get(SNAPSHOT_PATH)
+  const kill03 = h03.routes.get(KILL_PATH)
+  check('11.1 假 0.3.x：两条路由的注册参数里 auth === "required"（第 1 级：显式交给平台）',
+    snap03?.auth === 'required' && kill03?.auth === 'required',
+    `snapshot.auth=${String(snap03?.auth)} kill.auth=${String(kill03?.auth)}`)
+  const res03a = await h03.call(SNAPSHOT_PATH, { method: 'GET' })
+  const res03b = await h03.call(SNAPSHOT_PATH, { method: 'GET' })
+  check('11.1b 假 0.3.x：没有 requestRejection 也能正常拿到快照（没有误杀正常请求）',
+    res03a.statusCode === 200 && JSON.parse(res03a.body).ok === true
+      && res03b.statusCode === 200 && JSON.parse(res03b.body).ok === true,
+    `两次 status=${String(res03a.statusCode)}/${String(res03b.statusCode)}`)
+  const bareWarn03 = h03.logs.warn.filter(msg => msg.includes('没有来源/登录校验') || msg.includes('connection 服务缺失'))
+  check('11.1c 假 0.3.x：不再出现旧的那条「没有来源/登录校验」警告',
+    bareWarn03.length === 0, bareWarn03.join(' | '))
+  const neutral03 = h03.logs.info.filter(msg => msg.includes('已交给平台登录校验'))
+  check('11.1d 假 0.3.x：换成中性文案（已交给平台登录校验）而且连问两次只说一次',
+    neutral03.length === 1, `中性提醒 ${String(neutral03.length)} 次${neutral03.length > 0 ? `：${neutral03[0]}` : ''}`)
+
+  // 这一段要真杀进程所以再上一层拦截器（第 8 节结束时已还原成真 process.kill）。
+  const killCalls11 = []
+  const realKill11 = process.kill
+  process.kill = (pid, signal) => {
+    killCalls11.push({ pid: Number(pid), signal })
+    if (guardedPids.has(Number(pid))) {
+      throw Object.assign(new Error('selfcheck 拦下了对受保护 pid 的 kill'), { code: 'ESRCH' })
+    }
+    return realKill11(pid, signal)
+  }
+
+  // 11.2 假 0.2.x（关键反向断言）：带 requestRejection 的 connection，同时故意把
+  // peer 也传进来 —— 新写法绝不能因为「平台给了登录身份」就跳过老 fence。
+  const h02 = makeHarness(undefined, { peer: fakePeer03 })
+  const res02 = await h02.call(SNAPSHOT_PATH, { method: 'GET' })
+  check('11.2 假 0.2.x：requestRejection 仍然每个请求都被调用（老口径没被新写法丢掉）',
+    h02.fenceCalls.length === h02.calls && h02.calls > 0,
+    `请求 ${String(h02.calls)} 次，requestRejection 被问 ${String(h02.fenceCalls.length)} 次`)
+  check('11.2b 假 0.2.x：fence 放行时请求正常（peer 在场也不改变老行为）',
+    res02.statusCode === 200 && JSON.parse(res02.body).ok === true,
+    `status=${String(res02.statusCode)}`)
+  const h02deny = makeHarness(undefined, { rejection: 403, peer: fakePeer03 })
+  const res02deny = await h02deny.call(SNAPSHOT_PATH, { method: 'GET' })
+  check('11.2c 假 0.2.x：peer 在场 + fence 说 403 → 仍然 403（peer 顶不掉 fence）',
+    res02deny.statusCode === 403 && JSON.parse(res02deny.body).ok !== true,
+    `status=${String(res02deny.statusCode)} reason=${String(JSON.parse(res02deny.body).reason)}`)
+  if (liveProc === undefined) {
+    warn('11.2d 跳过：此刻没有占显存的进程可当靶子', '稍后再跑一次即可覆盖')
+  } else {
+    guardedPids.add(liveProc.pid)
+    const h02kill = makeHarness(undefined, { rejection: 401, peer: fakePeer03 })
+    const res02kill = await h02kill.call(KILL_PATH, { method: 'POST', body: JSON.stringify({ pid: liveProc.pid, signal: 'kill' }) })
+    check(`11.2d 假 0.2.x：fence 拒绝(401) + 真在 GPU 列表里的 pid=${String(liveProc.pid)} → 401 且一次都没走到 process.kill`,
+      res02kill.statusCode === 401 && JSON.parse(res02kill.body).ok !== true && killCalls11.length === 0,
+      `status=${String(res02kill.statusCode)}，尝试 kill 次数 ${String(killCalls11.length)}`)
+  }
+
+  // 11.3 两者都没有：connection 服务在场但没有 requestRejection，派发也不给 peer
+  // （= 老 webServer 配一个不认识的 connection 这种怪 profile）。必须不裸奔。
+  const hNone = makeHarness(undefined, { connection: { admit: () => ({}) } })
+  let noneErr = null
+  let resNone = null
+  try {
+    resNone = await hNone.call(SNAPSHOT_PATH, { method: 'GET' }, 6000)
+  } catch (error) {
+    noneErr = error
+  }
+  check('11.3 两者都没有：不裸奔（请求拿到 4xx），而且不抛异常',
+    noneErr === null && resNone !== null && resNone.statusCode >= 400 && resNone.statusCode < 500
+      && JSON.parse(resNone.body).ok !== true,
+    noneErr === null ? `status=${String(resNone?.statusCode)} reason=${String(JSON.parse(resNone?.body ?? '{}').reason)}` : String(noneErr?.message ?? noneErr))
+  const resNoneKill = await hNone.call(KILL_PATH, { method: 'POST', body: JSON.stringify({ pid: 999999999, signal: 'kill' }) })
+  check('11.3b 两者都没有：kill 路由同样 4xx，且一次都没走到 process.kill',
+    resNoneKill.statusCode >= 400 && resNoneKill.statusCode < 500 && JSON.parse(resNoneKill.body).ok !== true && killCalls11.length === 0,
+    `status=${String(resNoneKill.statusCode)}，尝试 kill 次数 ${String(killCalls11.length)}`)
+  await hNone.call(SNAPSHOT_PATH, { method: 'GET' })
+  const noneWarns = hNone.logs.warn.filter(msg => msg.includes('一律拒绝'))
+  check('11.3c 两者都没有：连问三次也只提醒一次（不刷日志）',
+    noneWarns.length === 1, `提醒 ${String(noneWarns.length)} 次${noneWarns.length > 0 ? `：${noneWarns[0]}` : ''}`)
+
+  process.kill = realKill11
+  check('11.3d 第 11 节全程没有对任何真实进程发过信号',
+    killCalls11.length === 0,
+    killCalls11.length === 0 ? '尝试 kill 次数 0' : killCalls11.map(c => `${String(c.pid)}/${String(c.signal)}`).join(','))
+
+  // 11.4 实测「0.2.2-rc.5 的 register 收到未知 auth 字段会不会报错」。
+  // 本机装了 0.2.2-rc.5 的旧版可对照（可用 DSH_OLD_WEBSERVER 指到别处）；
+  // 没装就只提醒不失败，免得自检脚本在别人机器上变红。
+  const oldWebserverEntry = process.env.DSH_OLD_WEBSERVER
+    ?? '/home/zhangjun/.nvm/versions/node/v24.22.1/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-host-webserver/lib/index.js'
+  let probe = null
+  let probeErr = null
+  try {
+    const oldMod = await import(oldWebserverEntry)
+    const OldWebServer = oldMod.WebServer
+    const fakeSelf = { exact: new Map(), prefixes: new Map() }
+    const probeRoute = { kind: 'exact', path: '/dsh-gpu-top/snapshot', handler: () => {}, auth: 'required' }
+    const probeDispose = OldWebServer.prototype.register.call(fakeSelf, probeRoute)
+    const stored = fakeSelf.exact.get('/dsh-gpu-top/snapshot')
+    probeDispose()
+    probe = {
+      threw: false,
+      storedAuth: stored?.auth,
+      handlerKept: typeof stored?.handler === 'function',
+      disposerOk: typeof probeDispose === 'function',
+      clearedAfterDispose: fakeSelf.exact.size === 0
+    }
+  } catch (error) {
+    probeErr = error
+  }
+  if (probeErr !== null && (probeErr.code === 'ERR_MODULE_NOT_FOUND' || probeErr.code === 'ENOENT')) {
+    warn('11.4 跳过：本机没有可对照的旧版 dsh-host-webserver 包', String(probeErr?.message ?? probeErr))
+  } else {
+    check('11.4 实测旧版 register（0.2.2-rc.5）：未知 auth 字段不报错、原样存下、析构照常（所以两版共用一份注册参数）',
+      probeErr === null && probe !== null && probe.threw === false && probe.storedAuth === 'required'
+        && probe.handlerKept === true && probe.disposerOk === true && probe.clearedAfterDispose === true,
+      probeErr === null ? JSON.stringify(probe) : `抛错：${String(probeErr?.message ?? probeErr)}`)
+  }
 
   // ---- 汇总 ---------------------------------------------------------------
   console.log('')

@@ -25,6 +25,11 @@ Linux/macOS/Windows 走同一份代码。没有 NVIDIA 驱动或找不到 `nvidi
 
 ## 挂载方式（二选一）
 
+适用的 dsh 版本：`>=0.2.2-rc.5 <0.4.0-0`（写在 `package.json` 的 `engines.dsh` 里，装了不兼容的版本会被跳过而不是硬跑）。
+两条路由的登录校验口径随版本不同：0.2.x 上由插件自己调 `connection.requestRejection(req)` 校验来源与登录；
+**0.3.x 起这个方法已经没有了**，插件改成注册路由时显式带 `auth: "required"`，登录校验由平台做（0.3.x 里不写也默认 required）。
+两者都没有的怪 profile 里，这两条路由一律拒绝，不会裸奔。
+
 ### A. 手工挂载（本机现在用的方式，不跑 pnpm）
 
 ```
