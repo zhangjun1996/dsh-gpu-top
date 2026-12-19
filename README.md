@@ -26,6 +26,12 @@ explains why instead of erroring.
 - **Kill** button: clicking turns the row into an inline confirmation first
   (SIGTERM or SIGKILL). Only processes the current user may signal can be killed;
   anything else reports the reason (for example an EUID mismatch on a root-owned process).
+- **Bottom bar**: when `dsh-better-sidebar` is installed, the plugin additionally registers a
+  bottom-bar-only tab type (`bottomOnly: true`) in that plugin's own registry, so the empty bottom
+  bar offers a "GPU monitor" card and clicking it places the panel in the bar (the bar is at least
+  120px tall and resizable; the panel scrolls inside itself). Without that plugin nothing happens —
+  no error, no registration — and the right-column tab is unaffected. When both places are visible,
+  each runs its own poll, gated by its own visibility.
 
 Polling stops while the tab is not in the foreground, and several sessions share one
 collection (700 ms host-side cache with single-flight).

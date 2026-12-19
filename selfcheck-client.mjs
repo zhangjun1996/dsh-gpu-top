@@ -245,6 +245,8 @@ item("exports.inject 含 slots / sidebarRightTabs / locale", () => {
   const inject = exportsObj && exportsObj.inject;
   assert(Array.isArray(inject), "inject 不是数组");
   for (const want of ["slots", "sidebarRightTabs", "locale"]) includes(JSON.stringify(inject), '"' + want + '"', "inject 缺 " + want);
+  // 反向：better-sidebar 走可选 ctx.inject，不许混进硬依赖清单（没装它的宿主会起不来）
+  assert(inject.indexOf("betterSidebar") < 0, "exports.inject 里出现了可选依赖 betterSidebar");
   return true;
 });
 item("exports.apply 是函数", () => {
@@ -254,7 +256,7 @@ item("exports.apply 是函数", () => {
 item("exports.__internals 齐备（仅供自检）", () => {
   const internals = exportsObj.__internals;
   assert(internals && typeof internals === "object", "缺 __internals");
-  for (const key of ["GpuPanel", "GpuTabBody", "shouldPoll", "routeUrl", "tone", "fmtGb", "fmtW", "fmtPct", "mergePrefs", "zh", "en"]) {
+  for (const key of ["GpuPanel", "GpuTabBody", "GpuBottomTab", "shouldPoll", "routeUrl", "tone", "fmtGb", "fmtW", "fmtPct", "mergePrefs", "zh", "en"]) {
     assert(internals[key] != null, "缺 __internals." + key);
   }
   return true;
@@ -264,18 +266,38 @@ item("exports.__internals 齐备（仅供自检）", () => {
 
 console.log("== 4. 页签注册（假 ctx） ==");
 
-function makeFakeCtx(activeLocale) {
+/**
+ * 假宿主 ctx。
+ * @param activeLocale - 假 locale 快照里的活动语言。
+ * @param options - { providers }：provider 名 → 值。ctx.inject 按宿主规则办：
+ *   依赖全部有 provider 才激活回调；缺任何一个就永不回调。
+ *   「有 key 但值是 undefined」= provider 在场但取出来是空（验 get 回空的场景）。
+ */
+function makeFakeCtx(activeLocale, options) {
+  const providers = (options && options.providers) || null;
   const effects = [];
   const listeners = {};
   const types = [];
   const slotRegs = [];
+  const injectCalls = [];
+  const runEffect = (fn, label) => {
+    const disposer = fn();
+    effects.push({ label, disposer });
+    return () => {
+      if (typeof disposer === "function") disposer();
+    };
+  };
   const ctx = {
-    effect(fn, label) {
-      const disposer = fn();
-      effects.push({ label, disposer });
-      return () => {
-        if (typeof disposer === "function") disposer();
-      };
+    effect: runEffect,
+    inject(deps, cb) {
+      injectCalls.push(Array.isArray(deps) ? deps.slice() : deps);
+      const allPresent = Array.isArray(deps) && providers != null && deps.every((d) => Object.prototype.hasOwnProperty.call(providers, d));
+      if (!allPresent) return () => {};
+      cb({
+        get: (name) => providers[name],
+        effect: runEffect
+      });
+      return () => {};
     },
     slots: {
       inject(name, cb) {
@@ -303,7 +325,7 @@ function makeFakeCtx(activeLocale) {
       };
     }
   };
-  return { ctx, effects, listeners, types, slotRegs };
+  return { ctx, effects, listeners, types, slotRegs, injectCalls };
 }
 
 const fake = makeFakeCtx("zh-CN");
@@ -363,6 +385,13 @@ item("没有注册 sidebar.right.pane.tab.title", () => {
   assertEqual(bad.length, 0, "不该注册 title 座位");
   return true;
 });
+item("没装 better-sidebar：ctx.inject 不激活，也不注册底栏页签，官方注册不受影响", () => {
+  assert(fake.injectCalls.some((d) => Array.isArray(d) && d.indexOf("betterSidebar") >= 0), "没有通过 ctx.inject 声明 betterSidebar 可选依赖");
+  assertEqual(fake.effects.some((e) => String(e.label).includes(": bottom tab")), false, "没装 better-sidebar 却注册了底栏页签");
+  assertEqual(fake.types.length, 1, "官方页签类型注册数变了");
+  assertEqual(fake.slotRegs.length, 1, "官方页签体注册数变了");
+  return true;
+});
 item("订阅 locale/change，且析构后不再回调", () => {
   const subs = fake.listeners["locale/change"] || [];
   assert(subs.length >= 1, "没有订阅 locale/change");
@@ -385,6 +414,96 @@ item("effect 标签齐全（type / body / locale / stylesheet）", () => {
   const labels = fake.effects.map((e) => e.label).join(",");
   for (const want of [": type", ": body", ": locale", ": stylesheet"]) includes(labels, want, "缺 effect 标签 " + want);
   return true;
+});
+
+// ---- better-sidebar 底栏注册（正反） --------------------------------------
+
+item("装了 better-sidebar：registerTab 恰好调用一次，描述符字段齐全", () => {
+  const registered = [];
+  const service = {
+    registerTab(def) {
+      registered.push(def);
+      return () => {};
+    }
+  };
+  const fakeBs = makeFakeCtx("zh-CN", { providers: { betterSidebar: service } });
+  try {
+    assertEqual(exportsObj.apply(fakeBs.ctx), undefined, "apply 返回值");
+    assertEqual(registered.length, 1, "registerTab 调用次数");
+    const d = registered[0];
+    assertEqual(d.id, "dsh-gpu-top", "底栏页签 id");
+    assertEqual(d.bottomOnly, true, "bottomOnly 必须为 true（不许往官方右列镜像）");
+    assertEqual(d.single, true, "single");
+    assert(typeof d.order === "number" && Number.isFinite(d.order), "order 应为有限数字，实际 " + JSON.stringify(d.order));
+    assertEqual(typeof d.title, "function", "title 应为 thunk");
+    assertEqual(d.title(), "GPU 监控", "中文 locale 下的底栏 title");
+    assertEqual(typeof d.icon, "function", "icon 应为函数");
+    const iconEl = d.icon(16);
+    assert(iconEl != null && typeof iconEl === "object", "icon(16) 没返回元素");
+    assertEqual(typeof d.component, "function", "component 应为函数");
+    assertEqual(d.component, exportsObj.__internals.GpuBottomTab, "component 不是 __internals.GpuBottomTab");
+    assertEqual(fakeBs.types.length, 1, "官方页签类型注册缺失");
+    assertEqual(fakeBs.slotRegs.length, 1, "官方页签体注册缺失");
+    assert(fakeBs.effects.some((e) => String(e.label).includes(": bottom tab")), "缺底栏页签的 effect 登记");
+    return true;
+  } finally {
+    for (const e of fakeBs.effects) if (typeof e.disposer === "function") e.disposer();
+  }
+});
+item("反例：better-sidebar 服务取出来是空 → 不抛错、不注册底栏，官方页签照常", () => {
+  const fakeNone = makeFakeCtx("zh-CN", { providers: { betterSidebar: undefined } });
+  try {
+    assertEqual(exportsObj.apply(fakeNone.ctx), undefined, "apply 应正常返回");
+    assertEqual(fakeNone.injectCalls.length, 1, "ctx.inject 调用次数");
+    assertEqual(fakeNone.effects.some((e) => String(e.label).includes(": bottom tab")), false, "服务为空却注册了底栏 effect");
+    assertEqual(fakeNone.types.length, 1, "官方页签类型注册缺失");
+    assertEqual(fakeNone.slotRegs.length, 1, "官方页签体注册缺失");
+    return true;
+  } finally {
+    for (const e of fakeNone.effects) if (typeof e.disposer === "function") e.disposer();
+  }
+});
+item("反例：registerTab 抛错（重复 id / 版本不支持）→ 插件不崩、一次性提醒、官方页签仍在", () => {
+  let calls = 0;
+  const fakeThrow = makeFakeCtx("zh-CN", {
+    providers: {
+      betterSidebar: {
+        registerTab() {
+          calls++;
+          throw new Error("duplicate tab id: dsh-gpu-top");
+        }
+      }
+    }
+  });
+  const realWarn = console.warn;
+  const warns = [];
+  console.warn = (...args) => {
+    warns.push(args.map(String).join(" "));
+  };
+  try {
+    assertEqual(exportsObj.apply(fakeThrow.ctx), undefined, "registerTab 抛错后 apply 仍应正常返回");
+    assertEqual(calls, 1, "registerTab 调用次数");
+    assertEqual(warns.filter((w) => w.includes("dsh-gpu-top")).length, 1, "一次性提醒条数应为 1，实际 " + JSON.stringify(warns));
+    assertEqual(fakeThrow.types.length, 1, "官方页签类型注册缺失");
+    assertEqual(fakeThrow.slotRegs.length, 1, "官方页签体注册缺失");
+    return true;
+  } finally {
+    console.warn = realWarn;
+    for (const e of fakeThrow.effects) if (typeof e.disposer === "function") e.disposer();
+  }
+});
+item("反例：老宿主没有 ctx.inject → 底栏注册整段跳过，官方页签照常，不抛错", () => {
+  const fakeOld = makeFakeCtx("zh-CN");
+  delete fakeOld.ctx.inject;
+  try {
+    assertEqual(exportsObj.apply(fakeOld.ctx), undefined, "apply 应正常返回");
+    assertEqual(fakeOld.effects.some((e) => String(e.label).includes(": bottom tab")), false, "老宿主上却尝试了底栏注册");
+    assertEqual(fakeOld.types.length, 1, "官方页签类型注册缺失");
+    assertEqual(fakeOld.slotRegs.length, 1, "官方页签体注册缺失");
+    return true;
+  } finally {
+    for (const e of fakeOld.effects) if (typeof e.disposer === "function") e.disposer();
+  }
 });
 
 // ---------------------------------------------------------------- 5. 渲染断言
@@ -1133,6 +1252,229 @@ item("窄屏样式：注入的 CSS 里系统区有收拢规则", () => {
   const cols = cq.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:\\s*(\\d+)px"));
   assert(cols && Number(cols[1]) >= 24, "窄屏标签列宽度可疑（标签会被挤掉）：" + (cols ? cols[1] + "px" : "没匹配到列定义"));
   return true;
+});
+
+// ------------------------------------------------ 5b. 底栏包装组件与轮询门
+
+/**
+ * 极简 hooks 运行时：useState / useRef / useMemo / useEffect 语义对齐 React
+ * （deps 用 Object.is 逐项比较；deps 变化才先跑旧 cleanup 再跑新 effect），
+ * createElement 与 MINI 同款。组件是我方代码、hook 语义是本脚本复刻（与 MINI 渲染项同性质）。
+ * __unmount 里 cleanup 抛错会直接冒泡成 FAIL —— 这正是我们要的（兜底路径不许抛）。
+ */
+function makeHooksReact() {
+  const sameDeps = (a, b) => {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => Object.is(v, b[i]));
+  };
+  let cur = null;
+  const react = {
+    createElement(type, config, ...children) {
+      const props = {};
+      if (config) {
+        for (const key of Object.keys(config)) {
+          if (key !== "key" && key !== "ref") props[key] = config[key];
+        }
+      }
+      const kids = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== true);
+      if (kids.length) props.children = props.children == null ? kids : [].concat(props.children, kids);
+      return { $$mini: true, type, props, key: config && config.key != null ? config.key : null };
+    },
+    useState(init) {
+      const i = cur.index++;
+      if (!(i in cur.slots)) cur.slots[i] = { state: typeof init === "function" ? init() : init };
+      const slot = cur.slots[i];
+      return [slot.state, (next) => {
+        slot.state = typeof next === "function" ? next(slot.state) : next;
+      }];
+    },
+    useRef(init) {
+      const i = cur.index++;
+      if (!(i in cur.slots)) cur.slots[i] = { refObj: { current: init === undefined ? null : init } };
+      return cur.slots[i].refObj;
+    },
+    useMemo(fn, deps) {
+      const i = cur.index++;
+      const prev = cur.slots[i];
+      if (!prev || !sameDeps(prev.deps, deps)) cur.slots[i] = { deps, value: fn() };
+      return cur.slots[i].value;
+    },
+    useEffect(fn, deps) {
+      const i = cur.index++;
+      const prev = cur.slots[i];
+      if (!prev || !sameDeps(prev.deps, deps)) {
+        const slot = { deps, cleanup: null };
+        cur.pending.push({ slot, oldCleanup: prev && typeof prev.cleanup === "function" ? prev.cleanup : null, fn });
+        cur.slots[i] = slot;
+      }
+    },
+    useLayoutEffect(fn, deps) {
+      react.useEffect(fn, deps);
+    },
+    /** 开始一次渲染：slots 是该组件实例跨渲染存活的槽位对象（首渲染传 {}）。 */
+    __begin(slots) {
+      cur = { slots, index: 0, pending: [] };
+    },
+    /** 渲染结束：先跑旧 cleanup 再跑新 effect（与 React 提交顺序一致）。 */
+    __commit() {
+      const list = cur.pending;
+      cur.pending = [];
+      for (const p of list) {
+        if (p.oldCleanup) p.oldCleanup();
+        const cleanup = p.fn();
+        p.slot.cleanup = typeof cleanup === "function" ? cleanup : null;
+      }
+    },
+    /** 模拟卸载：把该实例所有 effect cleanup 跑一遍，抛错直接冒泡。 */
+    __unmount(slots) {
+      for (const key of Object.keys(slots)) {
+        const slot = slots[key];
+        if (slot && typeof slot.cleanup === "function") {
+          slot.cleanup();
+          slot.cleanup = null;
+        }
+      }
+    }
+  };
+  return react;
+}
+
+const hooksReact = makeHooksReact();
+let hooksInternals = null;
+let hooksFetchCount = 0;
+item("第二份装载：用自带 hooks 运行时再实例化一个 client.js（供包装组件断言）", () => {
+  const src = readFileSync(clientPath, "utf8");
+  let def = null;
+  const windowShim = {
+    __ModuleLoader__: {
+      load(d) {
+        def = d;
+      }
+    }
+  };
+  new Function("window", "document", "localStorage", "fetch", src)(
+    windowShim,
+    fakeDocument,
+    fakeLocalStorage,
+    () => {
+      hooksFetchCount++;
+      return new Promise(() => {}); // 永挂起：只数次数，不推进后续逻辑
+    }
+  );
+  assert(def && typeof def.factory === "function", "第二份没有注册 factory");
+  const ex = def.factory((name) => {
+    assertEqual(name, "react", "第二份多 require 了模块");
+    return hooksReact;
+  });
+  hooksInternals = ex.__internals;
+  assert(hooksInternals && typeof hooksInternals.GpuBottomTab === "function", "第二份缺 __internals.GpuBottomTab");
+  assert(typeof hooksInternals.GpuTabBody === "function", "第二份缺 __internals.GpuTabBody");
+  return true;
+});
+
+const bottomCtx = {
+  locale: { getSnapshot: () => ({ active: "zh-CN", locales: [], revision: 1 }) },
+  on: () => () => {}
+};
+
+/** 渲染一次 GpuBottomTab（不套真实 React，直接当函数跑），返回它产出的元素。 */
+function renderBottomTab(slots, visible) {
+  hooksReact.__begin(slots);
+  const el = hooksInternals.GpuBottomTab({ ctx: bottomCtx, visible });
+  hooksReact.__commit();
+  return el;
+}
+
+item("底栏包装：visible 跟随 props、不带 signal；同 visible 下 useTabInfo 引用不变（防轮询重启）", () => {
+  assert(hooksInternals != null, "第二份未装载");
+  const slots = {};
+  const elA = renderBottomTab(slots, true);
+  assertEqual(elA.type, hooksInternals.GpuTabBody, "包装渲染的不是 GpuTabBody 本身");
+  const useInfoA = elA.props.useTabInfo;
+  assertEqual(typeof useInfoA, "function", "useTabInfo 应为函数");
+  assertEqual(elA.props.ctx, bottomCtx, "ctx 没透传");
+  const infoA = useInfoA();
+  assertEqual(infoA.tab.visible, true, "visible=true 没透传进 useTabInfo()");
+  assertEqual(infoA.tab.signal, undefined, "better-sidebar 不给 signal，包装也不许造一个每次都变的");
+
+  const elB = renderBottomTab(slots, true);
+  assert(elB.props.useTabInfo === useInfoA, "同一 visible 连渲两次，useTabInfo 引用变了（轮询会被反复重启）");
+  assertEqual(elB.props.useTabInfo().tab.visible, true, "重渲染后 visible 值不对");
+
+  const elC = renderBottomTab(slots, false);
+  assert(elC.props.useTabInfo !== useInfoA, "visible 变了 useTabInfo 应换新引用");
+  assertEqual(elC.props.useTabInfo().tab.visible, false, "visible=false 没透传进 useTabInfo()");
+  // 再切回 true：新引用、新值，不能停留在旧的 false
+  const elD = renderBottomTab(slots, true);
+  assertEqual(elD.props.useTabInfo().tab.visible, true, "切回 true 后 info 还停在旧值");
+  return true;
+});
+
+item("底栏包装→GpuTabBody：hidden 不轮询；visible 立即一发+排一个定时器；翻 hidden 即停；卸载即停（无 signal 兜底不抛）", () => {
+  assert(hooksInternals != null, "第二份未装载");
+  const wrapperSlots = {};
+  const hiddenInfo = renderBottomTab(wrapperSlots, false).props.useTabInfo;
+  const visibleInfo = renderBottomTab(wrapperSlots, true).props.useTabInfo;
+  assert(hiddenInfo !== visibleInfo, "visible 翻转后包装应换 useTabInfo 引用");
+
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let timerCount = 0;
+  try {
+    // GpuTabBody 的定时器走全局：只在这几次渲染期间换成计数替身，finally 恢复。
+    globalThis.setTimeout = (fn, ms) => {
+      if (typeof ms !== "number" || ms < 200) throw new Error("轮询间隔可疑：" + JSON.stringify(ms));
+      timerCount++;
+      return 0;
+    };
+    globalThis.clearTimeout = () => {};
+
+    const bodySlots = {};
+    // ① hidden：不许取数、不许排定时器
+    hooksFetchCount = 0;
+    timerCount = 0;
+    hooksReact.__begin(bodySlots);
+    hooksInternals.GpuTabBody({ ctx: bottomCtx, useTabInfo: hiddenInfo });
+    hooksReact.__commit();
+    assertEqual(hooksFetchCount, 0, "visible=false 竟发起了取数请求");
+    assertEqual(timerCount, 0, "visible=false 竟排了轮询定时器");
+
+    // ② visible：立即一发 snapshot + 排一个重复定时器
+    hooksFetchCount = 0;
+    timerCount = 0;
+    hooksReact.__begin(bodySlots);
+    hooksInternals.GpuTabBody({ ctx: bottomCtx, useTabInfo: visibleInfo });
+    hooksReact.__commit();
+    assertEqual(hooksFetchCount, 1, "visible=true 没有立即取一次快照");
+    assertEqual(timerCount, 1, "visible=true 没有安排刷新定时器");
+
+    // ③ 同值重渲染（换了包装实例、引用不同但 visible/signal 值相同）：effect 不许重跑
+    const freshVisibleInfo = renderBottomTab({}, true).props.useTabInfo;
+    assert(freshVisibleInfo !== visibleInfo, "夹具失效：两个包装引用相同");
+    hooksFetchCount = 0;
+    timerCount = 0;
+    hooksReact.__begin(bodySlots);
+    hooksInternals.GpuTabBody({ ctx: bottomCtx, useTabInfo: freshVisibleInfo });
+    hooksReact.__commit();
+    assertEqual(hooksFetchCount, 0, "同值重渲染重启了轮询取数");
+    assertEqual(timerCount, 0, "同值重渲染重启了轮询定时器");
+
+    // ④ 翻回 hidden：旧定时器被 clear（cleanup 不抛），新 effect 直接返回，不再取数
+    hooksFetchCount = 0;
+    timerCount = 0;
+    hooksReact.__begin(bodySlots);
+    hooksInternals.GpuTabBody({ ctx: bottomCtx, useTabInfo: hiddenInfo });
+    hooksReact.__commit();
+    assertEqual(hooksFetchCount, 0, "visible 翻 false 后仍发起取数");
+    assertEqual(timerCount, 0, "visible 翻 false 后又排了定时器");
+
+    // ⑤ 卸载：signal 是兜底自建的 AbortController，cleanup 必须安全跑完（抛错会直接 FAIL）
+    hooksReact.__unmount(bodySlots);
+    return true;
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
 });
 
 // ------------------------------ 自检自身防复发：定义了却从不调用的检查函数（假绿的根源）
