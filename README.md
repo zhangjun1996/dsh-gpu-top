@@ -189,7 +189,7 @@ node selfcheck.mjs          # host half: real nvidia-smi, cache, bounded exit, k
 node selfcheck-client.mjs   # client half: registration args, static render, pure helpers, URL prefix
 ```
 
-Current size: host half **120 checks** (including an injected fake `sysInfo` + fake platform to walk the
+Current size: host half **121 checks** (including an injected fake `sysInfo` + fake platform to walk the
 win32 and darwin paths, a static rule that `/proc` literals must be absent, and `userInfo()` throwing
 so only `user` goes null; 45 of them cover the login list — generated utmp fixtures for the field
 offsets, non-login record filtering, a ragged tail, `tv_sec = 0`, both time layouts, the 32-session cut,

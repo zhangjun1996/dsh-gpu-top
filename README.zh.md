@@ -174,7 +174,7 @@ node selfcheck.mjs          # 宿主半：真跑 nvidia-smi，验缓存/有界�
 node selfcheck-client.mjs   # 客户端半：验注册参数、静态渲染、纯函数与 URL 前缀
 ```
 
-当前规模：宿主半 **120 项**（含注入假 `sysInfo`+假平台跑 win32 / darwin 两条路径、`/proc` 字面量必须为 0、
+当前规模：宿主半 **121 项**（含注入假 `sysInfo`+假平台跑 win32 / darwin 两条路径、`/proc` 字面量必须为 0、
 `userInfo()` 抛错只让 `user` 变空；另有登录名单 45 项：自造 utmp 二进制夹具验字段偏移／非登录类型过滤／
 尾部残缺／`tv_sec=0`／两种时间布局／33 条截断／空文件与读不到两种状态／缓存只读一次，并与 `who` 逐条对数）；
 客户端半 **52 项**（4 项因本机没有 react/react-dom 明确标 SKIP，
