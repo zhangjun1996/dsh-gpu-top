@@ -857,13 +857,14 @@ function sysMetaAssertions(render, label) {
   const zh = makeT("zh");
   const en = makeT("en");
 
-  // 正面：中文下「已开机 3 天 4 小时 · 用户 zhangjun」都要出现
+  // 正面：中文下「已开机 3 天 4 小时 · 运行账号 zhangjun」都要出现
+  //（0.6.0 语义：这份夹具没有 users 字段 → 用户段回退成「运行账号 …」，不再是旧的「用户 …」）
   const zhMarkup = render(internals.GpuPanel, { ...panelProps, snapshot: sysMetaSnapshot, lang: "zh-CN" });
   const zhMeta = sysMetaOf(zhMarkup);
   assert(zhMeta != null, label + "：带 uptimeS/user 的快照没有渲染 -sysmeta 行");
   includes(zhMeta, zh("up", { t: "3 天 4 小时" }), label + "：缺「已开机 3 天 4 小时」");
-  includes(zhMeta, zh("user", { name: "zhangjun" }), label + "：缺「用户 zhangjun」");
-  // 用户名当文本渲染：整行内容就是「已开机 … · 用户 …」，没被拼进 class / 属性
+  includes(zhMeta, zh("user", { name: "zhangjun" }), label + "：缺「运行账号 zhangjun」回退段");
+  // 用户名当文本渲染：整行内容就是「已开机 … · 运行账号 …」，没被拼进 class / 属性
   assertEqual(zhMeta, zh("up", { t: "3 天 4 小时" }) + " · " + zh("user", { name: "zhangjun" }), label + "：小字内容或顺序不对");
   assertEqual(countOf(zhMarkup, 'class="' + SYS_NS + '-sysmeta"'), 1, label + "：-sysmeta 行数量不对");
   // 用户名只当文本渲染：不许进 className / style / data-*。
@@ -874,14 +875,14 @@ function sysMetaAssertions(render, label) {
   assert(!/data-[a-z-]*="[^"]*zhangjun/.test(zhMarkup), label + "：用户名被拼进了 data-* 属性");
   assert(!/title="[^"]*zhangjun/.test(String(sysSlice(zhMarkup))), label + "：系统区自己的 title 里混进了用户名");
 
-  // 英文：短式 up 3d 4h / user zhangjun
+  // 英文：短式 up 3d 4h / run as zhangjun（users 缺失时的运行账号回退）
   const enMarkup = render(internals.GpuPanel, { ...panelProps, snapshot: sysMetaSnapshot, lang: "en-US", t: en });
   const enMeta = sysMetaOf(enMarkup);
   assert(enMeta != null, label + "：英文快照没有 -sysmeta 行");
   // 先查单位本地化：这条挂了就是「英文界面下开机时长还是中文单位」那个 bug
   assert(!/天|小时|分/.test(enMeta), label + "：英文界面下开机时长还是中文单位（" + enMeta + "）");
   includes(enMeta, "up 3d 4h", label + "：英文缺 up 3d 4h");
-  includes(enMeta, "user zhangjun", label + "：英文缺 user zhangjun");
+  includes(enMeta, "run as zhangjun", label + "：英文缺 run as zhangjun 回退段");
   // 成对：中文不许出现英文短式
   assert(/(\d+d \d+h)/.test(enMeta), label + "：英文短式（3d 4h）没生效");
   assert(!/(\d+d \d+h)/.test(zhMeta), label + "：中文界面混进了英文短式");
@@ -1168,6 +1169,172 @@ item("系统区：已开机 + 用户 + 平台架构（正反都验，MINI 自带
     : SKIP;
 });
 
+// ------------------------------------------------ 登录名单（users / usersAtMs / usersTruncated）
+
+// 登录时刻用本地时区构造，断言里按同一口径复算期望串（zh：12-22 21:56；en：Dec 22 21:56）。
+const LOGIN_A = new Date(2026, 11, 21, 19, 29, 0).getTime();
+const LOGIN_B = new Date(2026, 11, 22, 21, 56, 0).getTime();
+const LOGIN_AT = new Date(2026, 11, 22, 22, 31, 5).getTime();
+const pad2 = (x) => String(x).padStart(2, "0");
+const expectLoginZh = (ts) => {
+  const d = new Date(ts);
+  return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+};
+const expectLoginEn = (ts) => {
+  const d = new Date(ts);
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric" }) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+};
+// 3 个账号 6 个会话；huangmingde 第一条 loginAtMs 为 null（不许冒出 1970），wangdongzhihan 一条闲置约 1 天。
+const users3x6 = [
+  { user: "zhangjun", tty: "pts/9", from: "10.85.35.13", loginAtMs: LOGIN_B, idleS: 1560 },
+  { user: "wangdongzhihan", tty: "pts/6", from: "127.0.0.1", loginAtMs: LOGIN_A, idleS: 95000 },
+  { user: "huangmingde", tty: "pts/13", from: ":pts/1:S.0", loginAtMs: null, idleS: 90000 },
+  { user: "zhangjun", tty: "pts/11", from: "10.85.35.13", loginAtMs: LOGIN_B, idleS: 60 },
+  { user: "wangdongzhihan", tty: "pts/7", from: "10.85.35.13", loginAtMs: LOGIN_A, idleS: 7200 },
+  { user: "huangmingde", tty: "pts/14", from: "10.85.35.9", loginAtMs: LOGIN_A, idleS: null }
+];
+const systemUsers3 = { ...systemMeta, users: users3x6, usersAtMs: LOGIN_AT, usersTruncated: false };
+
+/** 取 -users span 的行内文本 / 悬停 title；没有这个 span 返回 null。 */
+function usersInlineOf(markup) {
+  const m = String(markup).match(new RegExp('class="' + SYS_NS + '-users" title="[^"]*">([^<]*)<'));
+  return m ? m[1] : null;
+}
+function usersTitleOf(markup) {
+  const m = String(markup).match(new RegExp('class="' + SYS_NS + '-users" title="([^"]*)"'));
+  return m ? m[1] : null;
+}
+
+/**
+ * 「在线登录用户」断言（正反成对）：行内汇总＋悬停明细（3 账号 6 会话）、>4 账号收「等 N 人」、
+ * 空数组「当前无人登录」、users 缺失/null 回退「运行账号」、四类字段缺失不出现空段、
+ * usersTruncated 截断行、英文整段无中文残留、脏数据不抛错不含 undefined、usersAtMs 明细尾行。
+ */
+function sysUsersAssertions(render, label) {
+  const zh = makeT("zh");
+  const en = makeT("en");
+  const snap = (system, lang) => {
+    const t = String(lang).indexOf("zh") === 0 ? zh : en;
+    return render(internals.GpuPanel, { ...panelProps, snapshot: { ...snapshot, system }, lang, t });
+  };
+
+  // 1) 正面：3 账号 6 会话 → 行内「在线 3 人」＋去重保序的三个名字；悬停 6 行明细＋「共 6 个会话」。
+  const m1 = snap(systemUsers3, "zh-CN");
+  const inline1 = usersInlineOf(m1);
+  assert(inline1 != null, label + "：登录名单没有 -users span（行内汇总没渲染）");
+  assertEqual(inline1, zh("online", { n: 3, names: "zhangjun、wangdongzhihan、huangmingde" }), label + "：行内汇总不对（应为「在线 3 人：三个去重名字」）");
+  const title1 = usersTitleOf(m1);
+  assert(title1 != null, label + "：登录名单没有悬停 title");
+  const lines1 = String(title1).split("\n");
+  assertEqual(lines1[0], zh("sessTotal", { n: 6 }), label + "：悬停第一行不是「共 6 个会话」");
+  const details1 = lines1.filter((l) => /^[a-z][a-z0-9]* · /.test(l));
+  assertEqual(details1.length, 6, label + "：悬停会话明细行数（期望 6）：" + JSON.stringify(details1));
+  const zLine = details1.find((l) => l.startsWith("zhangjun · pts/9 ·"));
+  assert(zLine != null, label + "：悬停缺 zhangjun · pts/9 明细");
+  includes(zLine, zh("sessFrom", { v: "10.85.35.13" }), label + "：明细缺「来自 10.85.35.13」段");
+  includes(zLine, zh("sessLogin", { v: expectLoginZh(LOGIN_B) }), label + "：明细登录段缺失或不是 12-22 21:56 这种本地化格式");
+  includes(zLine, zh("sessIdle", { t: "26 分" }), label + "：明细缺「闲置 约26 分」段");
+  const hLine = details1.find((l) => l.startsWith("huangmingde · pts/13 ·"));
+  assert(hLine != null, label + "：悬停缺 huangmingde · pts/13 明细");
+  assert(!hLine.includes("登录"), label + "：loginAtMs:null 的会话仍显示登录段（会冒出 1970）");
+  assert(!title1.includes("1970"), label + "：悬停里出现 1970");
+  includes(title1, "名单更新于", label + "：usersAtMs 有值却没「名单更新于」尾行");
+  assert(/名单更新于\s*\S*\d{1,2}:\d{2}:\d{2}/.test(title1), label + "：「名单更新于」后面没有 hh:mm:ss 时刻");
+
+  // 2) 6 个不同账号 6 会话：行内最多 4 个名字并出现「等 6 人」；悬停仍列全 6 行。
+  const many = ["alice", "bob", "carol", "dave", "erin", "frank"].map((u) => ({ user: u, tty: "pts/2", from: null, loginAtMs: null, idleS: null }));
+  const inline2 = usersInlineOf(snap({ ...systemMeta, users: many, usersAtMs: null, usersTruncated: false }, "zh-CN"));
+  assert(inline2 != null, label + "：6 账号时行内没有 -users span");
+  assertEqual(inline2, zh("onlineMore", { n: 6, names: "alice、bob、carol、dave" }), label + "：>4 账号的行内汇总不是「前 4 个名字…等 6 人」");
+  for (const gone of ["erin", "frank"]) assert(!inline2.includes(gone), label + "：第 5/6 个名字（" + gone + "）没收成「等 N 人」");
+  assert(many.filter((s) => inline2.includes(s.user)).length <= 4, label + "：行内名字个数超过 4");
+  const details2 = String(usersTitleOf(snap({ ...systemMeta, users: many, usersAtMs: null, usersTruncated: false }, "zh-CN"))).split("\n").filter((l) => /^[a-z]+ · /.test(l));
+  assertEqual(details2.length, 6, label + "：行内折叠后悬停明细不是 6 行（悬停要列全）");
+
+  // 3) 空数组：拿到了但没人 → 「当前无人登录」，悬停不崩（没有 -users span）。
+  const meta3 = sysMetaOf(snap({ ...systemMeta, users: [], usersAtMs: null, usersTruncated: false }, "zh-CN"));
+  assert(meta3 != null, label + "：users:[] 把整行小字都弄没了");
+  includes(meta3, zh("nobody"), label + "：users:[] 缺「当前无人登录」");
+  assert(!meta3.includes("在线 0 人"), label + "：users:[] 显示「在线 0 人」");
+
+  // 4) 反向（老宿主 / 非 Linux / 读不到）：users 缺失、users:null → 回退「运行账号 zhangjun」，行内不含 undefined / null 字样。
+  for (const sys4 of [{ ...systemMeta }, { ...systemMeta, users: null }]) {
+    const meta4 = sysMetaOf(snap(sys4, "zh-CN"));
+    assert(meta4 != null, label + "：users 拿不到时整行小字都不见了");
+    includes(meta4, zh("user", { name: "zhangjun" }), label + "：users=" + JSON.stringify(sys4.users) + " 没回退「运行账号 zhangjun」");
+    assert(!meta4.includes("undefined") && !meta4.includes("null"), label + "：回退行含 undefined / null 字样（" + meta4 + "）");
+  }
+
+  // 5) 字段缺失组合：tty / from / loginAtMs / idleS 全 null → 明细就是光秃秃的账号名，没有空段、没有「 · · 」、没有 1970。
+  const title5 = usersTitleOf(snap({ ...systemMeta, users: [{ user: "alice", tty: null, from: null, loginAtMs: null, idleS: null }], usersAtMs: null, usersTruncated: false }, "zh-CN"));
+  assertEqual(title5, "alice", label + "：字段全缺失的会话明细仍有空段 / 多余行（" + title5 + "）");
+  assert(!title5.includes("来自 ") && !title5.includes("闲置 约") && !title5.includes(" · · ") && !title5.includes("1970"), label + "：字段缺失仍出现空段（" + title5 + "）");
+
+  // 6) usersTruncated:true → 悬停尾行追加「另有…会话未列出」。
+  const title6 = usersTitleOf(snap({ ...systemMeta, users: users3x6.slice(0, 2), usersAtMs: LOGIN_AT, usersTruncated: true }, "zh-CN"));
+  includes(title6, "会话未列出", label + "：usersTruncated:true 没追加「另有…会话未列出」行");
+  assert(!usersTitleOf(snap({ ...systemMeta, users: users3x6.slice(0, 2), usersAtMs: LOGIN_AT, usersTruncated: false }, "zh-CN")).includes("会话未列出"), label + "：usersTruncated:false 却出现截断行");
+
+  // 7) 英文界面：online 3 users / run as / no one logged in 都出现，行内＋悬停不残留中文。
+  const enSnap = snap(systemUsers3, "en-US");
+  const inline7 = String(usersInlineOf(enSnap));
+  includes(inline7, "online 3 users: ", label + "：英文行内缺 online 3 users");
+  includes(inline7, "wangdongzhihan", label + "：英文行内缺用户名");
+  const title7 = String(usersTitleOf(enSnap));
+  includes(title7, "6 sessions in total", label + "：英文悬停缺会话总数行");
+  includes(title7, "from 10.85.35.13", label + "：英文悬停缺 from 段");
+  includes(title7, "login " + expectLoginEn(LOGIN_B), label + "：英文悬停登录段不是 Dec 22 21:56 这种格式");
+  includes(title7, "idle ~", label + "：英文悬停缺 idle ~ 段");
+  assert(!/[\u4e00-\u9fff]/.test(inline7 + "\n" + title7), label + "：英文界面行内/悬停残留中文（" + inline7 + " | " + title7 + "）");
+  includes(String(sysMetaOf(snap({ ...systemMeta, users: null }, "en-US"))), "run as zhangjun", label + "：英文回退缺 run as zhangjun");
+  includes(String(sysMetaOf(snap({ ...systemMeta, users: [] }, "en-US"))), "no one logged in", label + "：英文空名单缺 no one logged in");
+
+  // 8) 脏数据：users 不是数组（回退运行账号）；名字空串 / 非对象会话（回落无人登录）；
+  //    超长名行内截断、悬停给全名；idleS 负数 / NaN 不出「闲置 约」空段 —— 全程不抛错、不含 undefined。
+  for (const junk of ["not-an-array", {}, 42, true]) {
+    const meta8 = sysMetaOf(snap({ ...systemMeta, users: junk, usersAtMs: null, usersTruncated: false }, "zh-CN"));
+    assert(meta8 != null && meta8.includes(zh("user", { name: "zhangjun" })), label + "：users=" + JSON.stringify(junk) + "（不是数组）没回退运行账号");
+    assert(meta8 != null && !meta8.includes("undefined"), label + "：users=" + JSON.stringify(junk) + " 行内出现 undefined");
+  }
+  const meta8b = sysMetaOf(snap({ ...systemMeta, users: [{ user: "" }, { user: "   " }, null, 7, []], usersAtMs: null, usersTruncated: false }, "zh-CN"));
+  assert(meta8b != null && meta8b.includes(zh("nobody")), label + "：名字全空 / 会话不是对象时没落到「当前无人登录」");
+  assert(meta8b != null && !meta8b.includes("undefined"), label + "：名字空串出现 undefined");
+  const dirtyLong = "wangdongzhihan_extremely_long_account_name";
+  const m8c = snap({
+    ...systemMeta,
+    users: [
+      { user: dirtyLong, tty: null, from: null, loginAtMs: null, idleS: null },
+      { user: "bob", tty: null, from: null, loginAtMs: null, idleS: -5 },
+      { user: "carol", tty: null, from: null, loginAtMs: null, idleS: NaN },
+      { user: "", tty: null, from: null, loginAtMs: null, idleS: null }
+    ],
+    usersAtMs: null,
+    usersTruncated: false
+  }, "zh-CN");
+  const inline8 = String(usersInlineOf(m8c));
+  includes(inline8, dirtyLong.slice(0, 16) + "…", label + "：超长账号名（>16 字符）行内没截断");
+  assert(!inline8.includes(dirtyLong), label + "：超长账号名整名漏进行内");
+  const title8 = String(usersTitleOf(m8c));
+  includes(title8, dirtyLong, label + "：悬停应给超长账号名全名");
+  assert(!title8.includes("闲置 约"), label + "：idleS 负数 / NaN 仍出现「闲置 约」空段");
+  assert(!inline8.includes("undefined") && !title8.includes("undefined"), label + "：脏数据渲染出现 undefined");
+
+  // 9) usersAtMs：有值 → 悬停尾行「名单更新于 hh:mm:ss」（第 1 项已查）；null → 该行不出现（第 5 项整串等于 alice 已查）。
+  const title9 = usersTitleOf(snap({ ...systemMeta, users: users3x6.slice(0, 2), usersAtMs: null, usersTruncated: false }, "zh-CN"));
+  assert(!title9.includes("名单更新于"), label + "：usersAtMs:null 仍追加「名单更新于」行");
+  return true;
+}
+
+item("登录名单：行内汇总 + 悬停明细（正反都验，真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return sysUsersAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("登录名单：行内汇总 + 悬停明细（正反都验，MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? sysUsersAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
 // ------------------------------------------------ 冻结契约字段名静态扫描
 
 const SYSTEM_FIELDS = [
@@ -1184,7 +1351,10 @@ const SYSTEM_FIELDS = [
   "user",
   "platform",
   "arch",
-  "hostname"
+  "hostname",
+  "users",
+  "usersAtMs",
+  "usersTruncated"
 ];
 
 /** 扫 sys.<字段>：只许出现冻结契约里的字段名（拼错会静默变 undefined，界面上全成 —）。 */

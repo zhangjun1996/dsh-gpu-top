@@ -5,7 +5,8 @@ Opening it shows a live panel: per-GPU utilization, VRAM, temperature, power and
 plus the processes currently holding VRAM.
 
 GPU numbers come straight from `nvidia-smi` (with `ps` for the process owner and full command
-line); whole-machine numbers (CPU, memory, uptime, user) come only from Node's built-in `node:os`.
+line); whole-machine numbers (CPU, memory, uptime, the account dsh runs as, and who is logged in)
+come from Node's built-in `node:os` plus, on Linux only, one read of the login-records file.
 No extra processes, no extra dependencies, and `nvitop` itself is not needed — the same code path
 covers Linux, macOS and Windows. When no NVIDIA driver or no `nvidia-smi` is present, the panel
 explains why instead of erroring.
@@ -16,7 +17,12 @@ explains why instead of erroring.
   (index / VRAM / utilization), process-table toggle, driver + CUDA version, last sample time.
 - System strip (above the cards, full width): one aggregate CPU bar (**not split per core**, with
   core count and 1/5/15-minute load in the small print), one memory bar (used/total, with available
-  RAM), plus a line like `up 3d 4h · user zhangjun`; hovering shows `platform arch hostname`. Both
+  RAM), plus a line like `up 3d 4h · online 3 users: zhangjun, huangmingde, wangdongzhihan`. The
+  second half is **who is logged in to this host** (not "who is using dsh"): at most 4 names inline,
+  longer lists collapse to "… 6 total"; hovering a name shows one line per session —
+  `pts/9 · from 10.85.35.13 · Dec 22 21:56 · idle ~26 min`. When login records cannot be read
+  (non-Linux, no permission) that slot falls back to `run as zhangjun` and is never left empty.
+  Hovering the whole line shows `platform arch hostname`. Both
   meters carry sparklines. On Windows there is no load-average semantics, so that part is simply
   omitted.
 - One card per GPU: utilization, VRAM used/total, temperature and power rows, each with an
@@ -143,13 +149,24 @@ Top level: `ok` / `backend` / `driver` / `cuda` / `ts` / `system{}` / `gpus[]` /
 `config{pollMs,showProcesses,allowKill,maxProcesses}`; on failure: `ok:false` + `reason` + `ts`
 (the HTTP status stays 200).
 
-`system{}` describes the whole machine (not per core; **only Node's built-in `node:os`, no subprocess
-and no platform-specific file reads**, so one code path covers Linux/macOS/Windows): `cpuPct`
+`system{}` describes the whole machine (not per core; Node's built-in `node:os`, **no subprocesses**,
+so one code path covers Linux/macOS/Windows; the single exception is the login list, which reads one
+login-records file on Linux): `cpuPct`
 (0..100, the delta between two consecutive `os.cpus()` tick samples) `cpuCores` `load1` `load5`
 `load15` (on Windows `os.loadavg()` is always 0, so these three are `null` under win32) `memTotalMiB`
 `memUsedMiB` (= total − avail) `memAvailMiB` (= `os.freemem()`; on Linux this measured identical to
 `MemAvailable` in `/proc/meminfo`) `uptimeS` `bootAtMs` `user` (`os.userInfo().username`) `platform`
-`arch` `hostname`. **There is no swap field**: `node:os` offers none, and we would rather show
+`arch` `hostname` `users` (sessions currently logged in to this host, or `null`) `usersAtMs` (when that
+list was sampled — up to 5s older than `ts`) `usersTruncated` (the list was cut at 32 sessions).
+
+`users[]` per session: `user` `tty` `from` (an IP, or a client string such as `tmux(428099).%3`)
+`loginAtMs` `idleS` (approximate idle seconds). This data exists on Linux only (macOS keeps utmpx with
+different offsets and values; Windows has no such file) — unreadable means `users:null`, and the UI
+then falls back to `run as …`, which is a different state from "data available, nobody logged in"
+(empty array). The list has its own **5s cache**, so a 0.5s poll never hits the disk every round.
+Idle comes from the terminal device's access time, which `relatime` only keeps to hour precision —
+hence the "~". **People using dsh through the browser are not in this list**; it counts SSH/terminal
+logins only. **There is no swap field**: `node:os` offers none, and we would rather show
 nothing than keep a platform-specific side path. Any unreadable field is `null`; if
 `os.userInfo()` throws only `user` becomes `null`. **Failure payloads (`ok:false`) also carry
 `system`**, and the UI draws the system strip above the error note — so CPU and memory stay visible
@@ -172,15 +189,21 @@ node selfcheck.mjs          # host half: real nvidia-smi, cache, bounded exit, k
 node selfcheck-client.mjs   # client half: registration args, static render, pure helpers, URL prefix
 ```
 
-Current size: host half **61 checks** (including an injected fake `sysInfo` + fake platform to walk the
+Current size: host half **120 checks** (including an injected fake `sysInfo` + fake platform to walk the
 win32 and darwin paths, a static rule that `/proc` literals must be absent, and `userInfo()` throwing
-so only `user` goes null); client half **43 checks** (4 marked SKIP because this machine has no
+so only `user` goes null; 45 of them cover the login list — generated utmp fixtures for the field
+offsets, non-login record filtering, a ragged tail, `tv_sec = 0`, both time layouts, the 32-session cut,
+"empty file" vs "cannot read", the 5s cache reading the file once, plus a line-by-line cross-check
+against `who`); client half **52 checks** (4 marked SKIP because this machine has no
 react/react-dom — never faked). Both suites carry anti-fake-green rules: every `*Assertions` function
 must actually be called, and a commented-out call does not count.
 
 ## Known limits
 
 - NVIDIA only (via `nvidia-smi`).
+- The login list is Linux-only (`/run/utmp`, fallback `/var/run/utmp`): on macOS/Windows it is not read
+  and the UI shows `run as …` instead; capped at 32 sessions; `idleS` precision is limited by `relatime`;
+  tmux/screen-derived sessions carry no login time in the records, so that part stays blank.
 - Whole-machine metrics use only `node:os`, so: **no swap numbers at all** (nothing to show rather than
   a platform-specific side path); **Windows has no load-average semantics** (`os.loadavg()` is always
   0, and the UI omits that part instead of showing a fake 0); the wording follows the host locale, and

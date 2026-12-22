@@ -3,8 +3,11 @@
 // 顺序调用 lib/index.js 注册的路由，逐项断言并打印 PASS/FAIL；任一失败退出码 1。
 import { Readable } from 'node:stream'
 import { readFile } from 'node:fs/promises'
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
 import * as nodeOs from 'node:os'
-import { apply } from './lib/index.js'
+import { apply, collectLoginUsers } from './lib/index.js'
 
 const SNAPSHOT_PATH = '/dsh-gpu-top/snapshot'
 const KILL_PATH = '/dsh-gpu-top/kill'
@@ -24,6 +27,11 @@ function check(label, ok, detail) {
 /** 非致命提醒（不计入失败）。 */
 function warn(label, detail) {
   console.log(`[WARN] ${label}${detail === undefined ? '' : `  ${detail}`}`)
+}
+
+/** 数一处正则的命中次数（0 命中时 String.prototype.match 返回 null）。 */
+function countMatches(text, regexp) {
+  return (text.match(regexp) ?? []).length
 }
 
 /**
@@ -86,6 +94,120 @@ function makeFakeOs(options) {
       return options.platformName
     }
   }
+}
+
+// —— 登录名单夹具：造 struct utmp 记录（定长 384 字节）----------------------
+// 夹具一律写在临时目录里（mkdtemp），跑完删掉，仓库里不留东西。
+const UTMP_SIZE = 384
+
+/** 把字符串按 latin1 写进定长字段；不补齐，尾巴留 0，就是 C 字符串。 */
+function putFixedString(record, offset, size, text) {
+  if (text === null || text === undefined || text === '') return
+  const bytes = Buffer.from(String(text), 'latin1')
+  bytes.copy(record, offset, 0, Math.min(bytes.length, size))
+}
+
+/** 点分 IPv4 按内存顺序写进 ut_addr_v6 的头 4 字节（127.0.0.1 → 7F 00 00 01）。 */
+function putAddrV6(record, offset, dotted) {
+  if (dotted === null || dotted === undefined || dotted === '') return
+  const parts = String(dotted).split('.').map(part => Number(part))
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+    throw new Error(`夹具里的假地址不合法：${String(dotted)}`)
+  }
+  parts.forEach((part, index) => { record[offset + index] = part })
+}
+
+/**
+ * 造一条 utmp 记录。
+ * @param opts.type ut_type，默认 7 = USER_PROCESS
+ * @param opts.layout 'time32'（本机实测：tv_sec@340 / ut_addr_v6@348）或
+ *                    'time64'（另一种 libc 的 8 字节对齐：tv_sec@344 BigUInt64 / ut_addr_v6@360）
+ * @param opts.fillTailFf true = 把 ut_session 起一直到地址区整段填 0xff，
+ *                        用来造「两种布局都不合理」的文件
+ */
+function utmpRecord(opts) {
+  const record = Buffer.alloc(UTMP_SIZE)
+  record.writeInt16LE(opts.type === undefined ? 7 : opts.type, 0)
+  record.writeInt32LE(opts.pid === undefined ? 4242 : opts.pid, 4)
+  putFixedString(record, 8, 32, opts.line)
+  putFixedString(record, 40, 4, opts.id)
+  putFixedString(record, 44, 32, opts.user)
+  putFixedString(record, 76, 256, opts.host)
+  if (opts.layout === 'time64') {
+    record.writeBigUInt64LE(BigInt(opts.sec === undefined ? 0 : opts.sec), 344)
+    record.writeUInt32LE(opts.usec === undefined ? 0 : opts.usec, 352)
+    putAddrV6(record, 360, opts.addr)
+  } else {
+    record.writeInt32LE(opts.sec === undefined ? 0 : opts.sec, 340)
+    record.writeUInt32LE(opts.usec === undefined ? 0 : opts.usec, 344)
+    putAddrV6(record, 348, opts.addr)
+  }
+  if (opts.fillTailFf === true) record.fill(0xff, 336, 364)
+  return record
+}
+
+/** 若干条记录拼成一个夹具文件。 */
+function utmpFile(records) {
+  return Buffer.concat(records)
+}
+
+/** 临时目录：跑完统一删（见汇总前的 cleanupFixtures）。 */
+const fixtureDirs = []
+function fixtureDir() {
+  const dir = mkdtempSync(join(nodeOs.tmpdir(), 'dsh-gpu-top-utmp-'))
+  fixtureDirs.push(dir)
+  return dir
+}
+function cleanupFixtures() {
+  for (const dir of fixtureDirs.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch (error) {
+      warn(`清理夹具目录失败：${dir}`, String(error?.message ?? error))
+    }
+  }
+}
+
+/** 把一个夹具写到临时目录，返回它的路径（每次一个新目录，保证名单缓存的键不串）。 */
+function writeUtmpFixture(name, bytes) {
+  const file = join(fixtureDir(), name)
+  writeFileSync(file, bytes)
+  return file
+}
+
+/** 拿夹具跑一次快照：每次一个新采集器实例，返回 { harness, body, system }。 */
+async function snapshotWithUtmp(config) {
+  const harness = makeHarness(config)
+  const res = await harness.call(SNAPSHOT_PATH, { method: 'GET' }, 9000)
+  const body = JSON.parse(res.body)
+  return { harness, res, body, system: body.system }
+}
+
+/**
+ * 自带的独立解码器：只按文档偏移取字段，不调 lib 里的解析函数。
+ * 真实机器对数用它当尺子，lib 的解析写错了这里对不上就会红。
+ */
+function decodeUtmpIndependently(buffer) {
+  const take = (base, offset, size) => {
+    let end = 0
+    while (end < size && buffer[base + offset + end] !== 0) end += 1
+    return buffer.toString('latin1', base + offset, base + offset + end)
+  }
+  const rows = []
+  for (let base = 0; base + UTMP_SIZE <= buffer.length; base += UTMP_SIZE) {
+    if (buffer.readInt16LE(base) !== 7) continue
+    const host = take(base, 76, 256)
+    rows.push({
+      user: take(base, 44, 32),
+      line: take(base, 8, 32),
+      host,
+      from: host === ''
+        ? `${String(buffer[base + 348])}.${String(buffer[base + 349])}.${String(buffer[base + 350])}.${String(buffer[base + 351])}`
+        : host,
+      sec: buffer.readInt32LE(base + 340)
+    })
+  }
+  return rows
 }
 
 /**
@@ -585,22 +707,49 @@ async function main() {
       && sys?.arch === nodeOs.arch()
       && sys?.hostname === nodeOs.hostname(),
     `user=${String(sys?.user)} platform=${String(sys?.platform)} arch=${String(sys?.arch)} hostname=${String(sys?.hostname)}`)
-  // 9.7c 内存对数改成「夹逼」：现采一次快照，紧挨着它前后各读一次 /proc/meminfo，
-  // 插件那份读数必须跟其中至少一次对得上（±64 MiB）。
-  // 为什么要改这条断言的写法（放宽容差 = 0，仍是 ±64 MiB）：原来拿第 9 节开头那次
-  // 快照去对几百毫秒之后才读的 /proc，而这台机器上 MemAvailable 一秒就能飘 100 MiB
-  // 以上，会假红（实测：183511 vs 183403，差 108 MiB）。把尺子挪到同一时刻之后
-  // 断言只变严不变松：插件读数必须落在采样窗口内。
+  // 9.7c 内存对数用「夹逼」：现采一次快照，紧挨着它前后各读一次 /proc/meminfo，插件那份
+  // 读数必须跟其中至少一边对得上。夹逼这个做法保留（不是改成只比一次）：插件读到的时刻
+  // 被夹在两侧读数中间，两侧各算一次差、取较小的那个再跟容差窗口比。
+  //
+  // 容差从固定 ±64 MiB 改成 max(256 MiB, 总内存的 1%)，窗口按这台机器的实际读数现算并打印，
+  // 不写死数字。为什么放宽：这台机器 MemAvailable 亚秒级就能漂 100 MiB 以上（实测
+  // 132771 vs 132658 = 113 MiB，连跑 3 遍红 1 次），窗口太紧会让「全绿」这个信号长期是
+  // 脏的，反而把真问题埋在一堆假红里。这条断言真正要防的是**量级错误**：单位弄错
+  // （kB 当 MiB、MiB 当 GiB）、total 与 avail 写反、拿内核 MemFree 冒充 MemAvailable——
+  // 这些都会差出几十 GiB 到几个数量级（本机实测 MemFree≈4.8 GiB 对 MemAvailable≈130 GiB），
+  // 宽窗口照样抓得住；下面 9.7c-rev 用「故意把 total 与 avail 互换」实测这一点。
   const memBefore = await readMeminfo()
   const freshSys = JSON.parse((await sysH.call(SNAPSHOT_PATH, { method: 'GET' }, 6000)).body).system ?? {}
   const memAfter = await readMeminfo()
   const memDiff = (a, b) => (a === null || b === null ? Number.POSITIVE_INFINITY : Math.abs(a - b))
-  const totalDrift = Math.min(memDiff(freshSys.memTotalMiB, memBefore.total), memDiff(freshSys.memTotalMiB, memAfter.total))
-  const availDrift = Math.min(memDiff(freshSys.memAvailMiB, memBefore.avail), memDiff(freshSys.memAvailMiB, memAfter.avail))
-  check('9.7c 内存两项与 /proc/meminfo 对数（夹逼：与采样窗口两侧读数至少一边 ±64 MiB）',
-    memBefore.total !== null && memBefore.avail !== null && memAfter.total !== null && memAfter.avail !== null
-      && totalDrift <= 64 && availDrift <= 64,
-    `total ${String(freshSys.memTotalMiB)} vs ${String(memBefore.total)}/${String(memAfter.total)}，avail ${String(freshSys.memAvailMiB)} vs ${String(memBefore.avail)}/${String(memAfter.avail)} MiB（最大偏差 total ${String(totalDrift)}、avail ${String(availDrift)}）`)
+  // 窗口按实际读数现算：max(256 MiB, 总内存的 1%)。再加一条自我约束：窗口不许超过总内存
+  // 的 1/4，超过就说明这条断言被放宽成了摆设，直接算失败。
+  const memTotalReference = Math.max(memBefore.total ?? 0, memAfter.total ?? 0)
+  const memOnePercentMiB = Math.round(memTotalReference / 100)
+  const memWindowMiB = Math.max(256, memOnePercentMiB)
+  const memWindowSane = memTotalReference > 0 && memWindowMiB <= memTotalReference / 4
+  /** 夹逼判据：报告值与窗口两侧读数中至少一边对上就算过。抽成函数好让反向用例复用同一个判据。 */
+  const memSandwichDrift = (reported, sideA, sideB) => Math.min(memDiff(reported, sideA), memDiff(reported, sideB))
+  const totalDrift = memSandwichDrift(freshSys.memTotalMiB, memBefore.total, memAfter.total)
+  const availDrift = memSandwichDrift(freshSys.memAvailMiB, memBefore.avail, memAfter.avail)
+  check(`9.7c 内存两项与 /proc/meminfo 对数（夹逼：与采样窗口两侧读数至少一边对上，窗口 ±${String(memWindowMiB)} MiB = max(256, 总内存 1%)）`,
+    memWindowSane && memBefore.total !== null && memBefore.avail !== null
+      && memAfter.total !== null && memAfter.avail !== null
+      && totalDrift <= memWindowMiB && availDrift <= memWindowMiB,
+    `窗口 ±${String(memWindowMiB)} MiB（总内存 ${String(memTotalReference)} MiB 的 1% = ${String(memOnePercentMiB)} MiB，与 256 MiB 取大；窗口占总内存 ${(100 * memWindowMiB / Math.max(1, memTotalReference)).toFixed(2)}%）：total ${String(freshSys.memTotalMiB)} vs ${String(memBefore.total)}/${String(memAfter.total)}，avail ${String(freshSys.memAvailMiB)} vs ${String(memBefore.avail)}/${String(memAfter.avail)} MiB（最大偏差 total ${String(totalDrift)}、avail ${String(availDrift)}）`)
+  // 9.7c-rev 反向：把 total 与 avail 故意互换（最常见的写错方式），同一个判据必须变红。
+  // 这一条是来证明「放宽窗口不是为了放过真错」：互换后偏差是百 GiB 量级，远超窗口。
+  const swappedTotalDrift = memSandwichDrift(freshSys.memTotalMiB, memBefore.avail, memAfter.avail)
+  const swappedAvailDrift = memSandwichDrift(freshSys.memAvailMiB, memBefore.total, memAfter.total)
+  const swapDistance = Math.abs((freshSys.memTotalMiB ?? 0) - (freshSys.memAvailMiB ?? 0))
+  if (swapDistance <= memWindowMiB) {
+    warn('9.7c-rev 跳过反向用例：这台机器 avail 与 total 相差不到一个窗口，互换看不出差别',
+      `相差 ${String(swapDistance)} MiB，窗口 ±${String(memWindowMiB)} MiB`)
+  } else {
+    check(`9.7c-rev 反向：把 total 与 avail 互换后，同一个判据必须变红（证明窗口放宽到 ±${String(memWindowMiB)} MiB 仍然抓得住写反字段这种真错）`,
+      !(swappedTotalDrift <= memWindowMiB && swappedAvailDrift <= memWindowMiB),
+      `互换后偏差：total ${String(swappedTotalDrift)}、avail ${String(swappedAvailDrift)} MiB（窗口只有 ±${String(memWindowMiB)} MiB）`)
+  }
 
   // 9.8 平台信息来源整个坏掉：GPU 照常，系统字段 null，且只提醒一次、文案不提 /proc。
   const brokenOs = makeFakeOs({
@@ -684,19 +833,40 @@ async function main() {
       && noUserSys.uptimeS === 42 && noUserSys.hostname === 'container' && noUserSys.load1 === 0.5,
     JSON.stringify(noUserSys))
 
-  // 9.13 全局静态检查：插件代码里彻底不再出现 /proc 读取，也没有 readProc 注入点。
+  // 9.13 全局静态检查：文件系统只许碰登录记录与终端设备，其它一律不动。
+  // 这一项改过口径（原来要求「任何文件系统导入都必须为 0 处」）：新增 system.users
+  // 之后，宿主半必须读 utmp 与 stat 终端设备，所以改成「只准 import 一次 node:fs、
+  // 只准用 readFileSync / statSync 这两个读接口」，同时新加了三条更狠的反向断言：
+  // 不写盘、不起新子进程、源码里出现的绝对路径字面量只能是这几条。
+  // /proc 与 readProc 仍然必须 0 处（登录名单走的是 utmp，不是内核伪文件系统）。
   const libText = await readFile(new URL('./lib/index.js', import.meta.url), 'utf8')
+  /** 每项是 [期望处数, 实际处数]。 */
   const staticScan = {
-    "'/proc 之类的路径字面量": (libText.match(/['"`]\/proc/g) ?? []).length,
-    'readProc 注入点': (libText.match(/readProc/g) ?? []).length,
-    "node:fs 导入（连文件系统都不碰）": (libText.match(/node:fs/g) ?? []).length,
-    'readFileSync / openSync': (libText.match(/readFileSync|openSync/g) ?? []).length,
-    '/proc 字样（含注释）': (libText.match(/\/proc/g) ?? []).length
+    "'/proc 之类的路径字面量": [0, countMatches(libText, /['"`]\/proc/g)],
+    'readProc 注入点': [0, countMatches(libText, /readProc/g)],
+    '/proc 字样（含注释）': [0, countMatches(libText, /\/proc/g)],
+    'node:fs 导入（只此一处，给登录名单用）': [1, countMatches(libText, /node:fs/g)],
+    'readFileSync( 调用': [1, countMatches(libText, /readFileSync\(/g)],
+    'statSync( 调用': [1, countMatches(libText, /statSync\(/g)],
+    'openSync / 任何写盘接口': [0, countMatches(libText, /openSync|writeFileSync|appendFileSync|writeFile\(|unlinkSync|rmSync|mkdirSync|createWriteStream|createReadStream/g)],
+    'spawn / execSync / execa / fork（登录名单不起子进程）': [0, countMatches(libText, /\bspawn\b|execSync|execa|\bfork\s*\(/g)],
+    'child_process 导入': [1, countMatches(libText, /node:child_process/g)],
+    'execFile( 调用': [1, countMatches(libText, /execFile\(/g)]
   }
-  const dirty = Object.entries(staticScan).filter(([, count]) => count !== 0)
-  check('9.13 静态扫描：lib/index.js 里没有 /proc 字面量、没有 readProc、也没有任何文件系统导入',
+  const dirty = Object.entries(staticScan).filter(([, [expected, actual]]) => expected !== actual)
+  check('9.13 静态扫描：没有 /proc、没有 readProc；node:fs 只 import 一次、只用 readFileSync + statSync 读；不写盘、不多起进程',
     dirty.length === 0,
-    dirty.length === 0 ? '全部 0 处' : dirty.map(([k, v]) => `${k} ${String(v)} 处`).join('，'))
+    dirty.length === 0
+      ? Object.entries(staticScan).map(([k, [e, a]]) => `${k}=${String(a)}`).join('，')
+      : dirty.map(([k, [e, a]]) => `${k} 期望 ${String(e)} 实际 ${String(a)}`).join('，'))
+  // 源码里出现的所有绝对路径字面量，只能是「两条路由 + 两个 utmp 候选路径 + /dev/ 前缀
+  // + basename 切字符串用的斜杠」。加新路径必须显式加白名单，逼着人过一遍脑子。
+  const pathLiterals = [...new Set((libText.match(/['"`]\/[A-Za-z0-9_./-]*['"`]/g) ?? []).map(text => text.slice(1, -1)))]
+  const allowedPaths = new Set(['/dsh-gpu-top/snapshot', '/dsh-gpu-top/kill', '/run/utmp', '/var/run/utmp', '/dev/', '/'])
+  const strayPaths = pathLiterals.filter(path => !allowedPaths.has(path))
+  check('9.13c 反向：lib/index.js 里除「两条路由 + 两个 utmp 候选路径 + /dev/ 前缀」之外没有别的绝对路径字面量（运行期被注入的路径只影响登录名单那三格，见 12.12/12.13）',
+    strayPaths.length === 0 && pathLiterals.length >= 6,
+    `实际字面量：${pathLiterals.join(' ')}${strayPaths.length > 0 ? ` 越界：${strayPaths.join(' ')}` : ''}`)
   check('9.13b 唯一被允许的子进程只有 nvidia-smi 那条 execFile（系统区不起进程）',
     (libText.match(/node:child_process/g) ?? []).length === 1
       && (libText.match(/execFile\(/g) ?? []).length === 1,
@@ -893,6 +1063,472 @@ async function main() {
       probeErr === null ? JSON.stringify(probe) : `抛错：${String(probeErr?.message ?? probeErr)}`)
   }
 
+  // ---- 12. 登录名单 system.users / usersAtMs / usersTruncated --------------
+  // 夹具一律写在临时目录（mkdtemp），跑完删掉。每一套夹具都在自己的目录里，
+  // 这样 lib 里那份 5 秒名单缓存的键不会串到别的用例上。
+  const nowMs = Date.now()
+  const baseSec = Math.floor(nowMs / 1000)
+  const secAgo = ago => baseSec - ago
+  const usersOf = system => system?.users
+  const byUser = list => [...(list ?? [])].map(item => item.user)
+  const sortedUsers = list => byUser(list).sort().join(' ')
+  const findUser = (list, name) => (list ?? []).find(item => item.user === name) ?? null
+  /** 夹具里刻意用不存在的终端名（/dev/pts/9xx、/dev/tty901 都没有），
+   *  这样 idleS 恒为 null，排序就只剩 loginAtMs 一个变量，结果可以手算。 */
+
+  // 夹具 A：16 条混合记录 —— 9 条 USER_PROCESS（其中 1 条空用户名要丢）、7 条其它 ut_type。
+  const fixtureA = utmpFile([
+    utmpRecord({ type: 2, user: 'rebootuser', line: '~', host: 'kernel' }),
+    utmpRecord({ type: 1, user: 'runleveluser', line: '~' }),
+    utmpRecord({ type: 8, user: 'deaduser', line: 'pts/977', addr: '203.0.113.9', pid: 901 }),
+    utmpRecord({ user: 'alice', line: 'pts/901', host: '10.85.35.13', sec: secAgo(300), pid: 902 }),
+    utmpRecord({ user: 'bob', line: 'pts/902', addr: '192.0.2.7', sec: secAgo(3600), pid: 903 }),
+    utmpRecord({ user: 'carol', line: '', sec: secAgo(7200), pid: 904 }),
+    utmpRecord({ user: 'dave', line: 'pts/903', sec: 0, pid: 905 }),
+    utmpRecord({ user: '', line: 'pts/904', host: 'no-user-should-show', sec: secAgo(10), pid: 906 }),
+    utmpRecord({ user: 'erin', line: 'pts/905', host: 'tmux(4242).%3', sec: secAgo(30), pid: 907 }),
+    utmpRecord({ user: 'caf\u00e9', line: 'tty901', host: ':pts/1:S.0', sec: secAgo(90), pid: 908 }),
+    utmpRecord({ type: 8, user: 'ghostuser', line: 'pts/906', pid: 909 }),
+    utmpRecord({ user: 'frank', line: 'pts/907', addr: '127.0.0.1', sec: secAgo(45), pid: 910 }),
+    utmpRecord({ type: 7, user: 'grace', line: 'pts/908', sec: secAgo(120), pid: 911 }),
+    utmpRecord({ type: 8, user: 'henryuser', line: 'pts/909', pid: 912 }),
+    utmpRecord({ type: 2, user: 'shutdownuser', line: '~', pid: 913 }),
+    utmpRecord({ type: 8, user: 'ivanuser', line: 'pts/910', pid: 914 })
+  ])
+  const fixtureAPath = writeUtmpFixture('fixture-a.utmp', fixtureA)
+  const caseA = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [fixtureAPath] })
+  const usersA = usersOf(caseA.system)
+
+  check('12.0 夹具自测：utmpRecord 写出来的字节符合文档偏移（384 一条，type/line/user/host/tv_sec/addr 各归各位）',
+    fixtureA.length === 16 * UTMP_SIZE
+      && fixtureA.readInt16LE(2 * UTMP_SIZE) === 8
+      && fixtureA.readInt32LE(3 * UTMP_SIZE + 4) === 902
+      && fixtureA.toString('latin1', 3 * UTMP_SIZE + 8, 3 * UTMP_SIZE + 15) === 'pts/901'
+      && fixtureA.toString('latin1', 3 * UTMP_SIZE + 44, 3 * UTMP_SIZE + 49) === 'alice'
+      && fixtureA.toString('latin1', 3 * UTMP_SIZE + 76, 3 * UTMP_SIZE + 87) === '10.85.35.13'
+      && fixtureA.readInt32LE(3 * UTMP_SIZE + 340) === secAgo(300)
+      // alice 只有 ut_host，没有 addr_v6 → 地址区必须全 0（这才叫「没有来源地址」）
+      && [0, 1, 2, 3].every(i => fixtureA[3 * UTMP_SIZE + 348 + i] === 0)
+      // bob 只有 addr_v6：192.0.2.7 按内存顺序落在 @348（ut_host 全 0）
+      && [fixtureA[4 * UTMP_SIZE + 348], fixtureA[4 * UTMP_SIZE + 349], fixtureA[4 * UTMP_SIZE + 350], fixtureA[4 * UTMP_SIZE + 351]].join('.') === '192.0.2.7'
+      && [0, 1, 2, 3].every(i => fixtureA[4 * UTMP_SIZE + 76 + i] === 0),
+    `夹具 ${String(fixtureA.length)} 字节 / ${String(fixtureA.length / UTMP_SIZE)} 条`)
+
+  check('12.1 16 条混合夹具 → 只留 USER_PROCESS 且非空用户名：8 条，用户集合与手算一致',
+    Array.isArray(usersA) && usersA.length === 8
+      && sortedUsers(usersA) === 'alice bob caf\u00e9 carol dave erin frank grace',
+    `实际 ${String(usersA?.length)} 条：${sortedUsers(usersA)}`)
+  check('12.2 排序：idleS 全 null 时按 loginAtMs 降序，登录时间 null 的排最后',
+    byUser(usersA).join(' ') === 'erin frank caf\u00e9 grace alice bob carol dave',
+    `实际顺序：${byUser(usersA).join(' → ')}`)
+  check('12.3 from 三种取法都对：ut_host 优先 / 只有 addr_v6 时拼点分 IPv4（含 127.0.0.1）/ 都没有给 null',
+    findUser(usersA, 'alice')?.from === '10.85.35.13'
+      && findUser(usersA, 'bob')?.from === '192.0.2.7'
+      && findUser(usersA, 'frank')?.from === '127.0.0.1'
+      && findUser(usersA, 'carol')?.from === null
+      && findUser(usersA, 'erin')?.from === 'tmux(4242).%3'
+      && findUser(usersA, 'caf\u00e9')?.from === ':pts/1:S.0',
+    `alice=${String(findUser(usersA, 'alice')?.from)} bob=${String(findUser(usersA, 'bob')?.from)} frank=${String(findUser(usersA, 'frank')?.from)} carol=${String(findUser(usersA, 'carol')?.from)} erin=${String(findUser(usersA, 'erin')?.from)} caf\u00e9=${String(findUser(usersA, 'caf\u00e9')?.from)}`)
+  check('12.4 tty：正常终端名去掉尾部 NUL 原样给；空 line 给 null（不是空串）',
+    findUser(usersA, 'alice')?.tty === 'pts/901'
+      && findUser(usersA, 'caf\u00e9')?.tty === 'tty901'
+      && findUser(usersA, 'carol')?.tty === null,
+    `alice=${String(findUser(usersA, 'alice')?.tty)} caf\u00e9=${String(findUser(usersA, 'caf\u00e9')?.tty)} carol=${JSON.stringify(findUser(usersA, 'carol')?.tty)}`)
+  check('12.5 反向：ut_type 不是 7 的记录（BOOT/RUNLVL/DEAD）全被过滤；ut_user 为空的记录被丢弃',
+    usersA.length === 8
+      && usersA.every(item => !['deaduser', 'ghostuser', 'henryuser', 'ivanuser', 'rebootuser', 'runleveluser', 'shutdownuser'].includes(item.user))
+      && usersA.every(item => item.user !== '')
+      && usersA.every(item => item.tty !== 'pts/977'),
+    `过滤后 8 条：${sortedUsers(usersA)}`)
+  check('12.6 tv_sec = 0 的记录 → loginAtMs === null（不是 1970，也不是 0）；其余字段照常',
+    findUser(usersA, 'dave')?.loginAtMs === null
+      && findUser(usersA, 'dave')?.tty === 'pts/903'
+      && usersA.every(item => item.loginAtMs === null || item.loginAtMs > 1_600_000_000_000),
+    `dave.loginAtMs=${JSON.stringify(findUser(usersA, 'dave')?.loginAtMs)}`)
+  check('12.7 非 ASCII 用户名按 latin1 读取不被破坏（caf\\u00e9 原样回来）',
+    usersA.some(item => item.user === 'caf\u00e9') && usersA.every(item => !item.user.includes('\ufffd')),
+    sortedUsers(usersA))
+  check('12.8 users 是数组时 usersAtMs 必须是本次采集时刻（数字）、usersTruncated 是布尔',
+    Array.isArray(usersA) && typeof caseA.system.usersAtMs === 'number' && Number.isFinite(caseA.system.usersAtMs)
+      && Math.abs(caseA.system.usersAtMs - nowMs) < 20_000 && typeof caseA.system.usersTruncated === 'boolean'
+      && caseA.system.usersTruncated === false,
+    `usersAtMs=${String(caseA.system.usersAtMs)} truncated=${String(caseA.system.usersTruncated)}`)
+
+  // 12.9 尾部多 100 字节残缺：只丢残缺，其余照常，并且日志里有一条提醒。
+  const tailBuf = Buffer.concat([fixtureA, Buffer.alloc(100, 0xa5)])
+  const tailPath = writeUtmpFixture('fixture-tail.utmp', tailBuf)
+  const caseTail = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [tailPath] })
+  check('12.9 文件尾部多 100 字节残缺 → 只丢残缺，8 条照常、顺序不变、usersAtMs 仍有值',
+    byUser(usersOf(caseTail.system)).join(' ') === byUser(usersA).join(' ')
+      && typeof caseTail.system.usersAtMs === 'number' && caseTail.system.usersTruncated === false,
+    `${String(usersOf(caseTail.system)?.length)} 条：${sortedUsers(usersOf(caseTail.system))}`)
+  const tailWarns = caseTail.harness.logs.warn.filter(msg => msg.includes('凑不满一条记录'))
+  check('12.9b 残缺只提醒一次，且文案说明按 384 字节解析',
+    tailWarns.length === 1 && tailWarns[0].includes('384'),
+    `${String(tailWarns.length)} 条${tailWarns.length > 0 ? `：${tailWarns[0]}` : ''}`)
+
+  // 12.10 8 字节 time_t 布局夹具（tv_sec@344 BigUInt64 / ut_addr_v6@360）。
+  const wideBuf = utmpFile([
+    utmpRecord({ layout: 'time64', user: 'wideone', line: 'pts/911', sec: secAgo(123), usec: 456789, addr: '198.51.100.4', pid: 921 }),
+    utmpRecord({ layout: 'time64', user: 'widetwo', line: 'pts/912', sec: secAgo(456), addr: '198.51.100.5', pid: 922 })
+  ])
+  const widePath = writeUtmpFixture('fixture-time64.utmp', wideBuf)
+  const caseWide = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [widePath] })
+  const usersWide = usersOf(caseWide.system)
+  check('12.10 8 字节 time_t 布局夹具：探测分支取到正确时间（毫秒精确）+ 地址也按 @360 偏移取',
+    usersWide.length === 2
+      && findUser(usersWide, 'wideone')?.loginAtMs === secAgo(123) * 1000
+      && findUser(usersWide, 'widetwo')?.loginAtMs === secAgo(456) * 1000
+      && findUser(usersWide, 'wideone')?.from === '198.51.100.4'
+      && findUser(usersWide, 'widetwo')?.from === '198.51.100.5',
+    `wideone=${String(findUser(usersWide, 'wideone')?.loginAtMs)}（期望 ${String(secAgo(123) * 1000)}）from=${String(findUser(usersWide, 'wideone')?.from)}`)
+  check('12.10b 8 字节夹具没有被 @340 的填充 0 骗去走 4 字节布局（登录时间不是 null）',
+    usersWide.every(item => typeof item.loginAtMs === 'number'),
+    JSON.stringify(byUser(usersWide)) + ' ' + JSON.stringify((usersWide ?? []).map(item => item.loginAtMs)))
+
+  // 12.11 两种布局都不合理（时间/地址区整段 0xff）→ 时间全 null、不抛、有一条提醒。
+  const ffBuf = utmpFile([
+    utmpRecord({ fillTailFf: true, user: 'ffone', line: 'pts/913', host: 'ff-host.example', pid: 931 }),
+    utmpRecord({ fillTailFf: true, user: 'fftwo', line: 'pts/914', pid: 932 })
+  ])
+  const ffPath = writeUtmpFixture('fixture-ff.utmp', ffBuf)
+  let caseFfErr = null
+  let caseFf = null
+  try {
+    caseFf = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [ffPath] })
+  } catch (error) {
+    caseFfErr = error
+  }
+  const usersFf = caseFf === null ? null : usersOf(caseFf.system)
+  check('12.11 反向：两种时间布局都不合理（整段 0xff）→ 不抛异常、ok 仍 true、名单照常返回、登录时间全 null',
+    caseFfErr === null && caseFf?.body.ok === true && Array.isArray(usersFf) && usersFf.length === 2
+      && usersFf.every(item => item.loginAtMs === null)
+      && usersFf.every(item => typeof item.user === 'string' && item.user !== '')
+      && usersFf.every(item => item.tty !== null),
+    caseFfErr === null ? `2 条，loginAtMs=${JSON.stringify((usersFf ?? []).map(item => item.loginAtMs))}` : `抛错：${String(caseFfErr?.message ?? caseFfErr)}`)
+  check('12.11b 认不出布局时不猜：地址也不给（ut_host 有值仍照常），并有一条「布局认不出来」提醒',
+    findUser(usersFf, 'ffone')?.from === 'ff-host.example'
+      && findUser(usersFf, 'fftwo')?.from === null
+      && caseFf.harness.logs.warn.some(msg => msg.includes('布局认不出来')),
+    `ffone.from=${String(findUser(usersFf, 'ffone')?.from)} fftwo.from=${String(findUser(usersFf, 'fftwo')?.from)} warn=${JSON.stringify(caseFf.harness.logs.warn)}`)
+
+  // 12.12 截断：33 条只返回 32 条并置标记；31 条不置标记（反向：别把没截断的报成截断）。
+  const many = limit => utmpFile(Array.from({ length: limit }, (_, index) => utmpRecord({
+    user: `u${String(index + 1).padStart(2, '0')}`,
+    line: `pts/${String(1000 + index)}`,
+    sec: 0,
+    pid: 1000 + index
+  })))
+  const many33Path = writeUtmpFixture('fixture-33.utmp', many(33))
+  const case33 = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [many33Path] })
+  check('12.12 33 条夹具 → 只返回 32 条、usersTruncated === true、按排序砍掉的是最后一条（u33）',
+    usersOf(case33.system).length === 32 && case33.system.usersTruncated === true
+      && findUser(usersOf(case33.system), 'u01') !== null
+      && findUser(usersOf(case33.system), 'u33') === null,
+    `返回 ${String(usersOf(case33.system).length)} 条 truncated=${String(case33.system.usersTruncated)} 用户：${sortedUsers(usersOf(case33.system)).slice(0, 80)}…`)
+  const many31Path = writeUtmpFixture('fixture-31.utmp', many(31))
+  const case31 = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [many31Path] })
+  check('12.12b 反向：31 条夹具 → 31 条全返回、usersTruncated === false（不是默认 true）',
+    usersOf(case31.system).length === 31 && case31.system.usersTruncated === false,
+    `返回 ${String(usersOf(case31.system).length)} 条 truncated=${String(case31.system.usersTruncated)}`)
+
+  // 12.13 反向：路径不存在 → 三格全退回「拿不到」，但系统区其它字段必须齐全。
+  const missingPath = join(fixtureDir(), 'does-not-exist.utmp')
+  const caseMissing = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [missingPath] })
+  const missingSys = caseMissing.system ?? {}
+  check('12.13 反向：夹具路径不存在 → users === null 且 usersAtMs === null、usersTruncated === false（不是空数组）',
+    caseMissing.body.ok === true && missingSys.users === null && missingSys.usersAtMs === null && missingSys.usersTruncated === false,
+    `users=${JSON.stringify(missingSys.users ?? null)} usersAtMs=${JSON.stringify(missingSys.usersAtMs ?? null)} truncated=${String(missingSys.usersTruncated)}`)
+  check('12.13b 反向：名单拿不到时 system 其它字段一个都不能少（CPU / 内存 / 开机 / user / 平台 全部照旧）',
+    typeof missingSys.cpuPct === 'number' && Number.isFinite(missingSys.cpuPct)
+      && Number.isInteger(missingSys.cpuCores) && missingSys.cpuCores > 0
+      && typeof missingSys.memTotalMiB === 'number' && missingSys.memTotalMiB > 0
+      && typeof missingSys.memUsedMiB === 'number' && missingSys.memUsedMiB > 0
+      && typeof missingSys.uptimeS === 'number' && missingSys.uptimeS > 0
+      && typeof missingSys.bootAtMs === 'number' && missingSys.bootAtMs > 0
+      && typeof missingSys.user === 'string' && missingSys.user !== ''
+      && missingSys.platform === 'linux' && typeof missingSys.hostname === 'string'
+      && (caseMissing.body.gpus ?? []).length > 0,
+    `cpuPct=${String(missingSys.cpuPct)} mem=${String(missingSys.memTotalMiB)}MiB up=${String(missingSys.uptimeS)}s user=${String(missingSys.user)} gpus=${String((caseMissing.body.gpus ?? []).length)}`)
+  const missingWarns = caseMissing.harness.logs.warn.filter(msg => msg.includes('读不到登录记录文件'))
+  check('12.13c 名单读不到只提醒一次（连采两次也不刷屏）',
+    missingWarns.length === 1 && missingWarns[0].includes(missingPath),
+    `${String(missingWarns.length)} 条${missingWarns.length > 0 ? `：${missingWarns[0]}` : ''}`)
+
+  // 12.14 反向：chmod 000 的夹具（我们进程 uid 不是 0）→ 同样按「拿不到」处理。
+  const lockedPath = writeUtmpFixture('fixture-locked.utmp', fixtureA)
+  chmodSync(lockedPath, 0)
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null
+  if (uid === 0) {
+    warn('12.14 跳过 chmod 000 用例：本进程是 root，读什么都不受权限限制', `uid=${String(uid)}`)
+    const caseLocked = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [lockedPath] })
+    check('12.14 反向（root 降级口径）：读不到时三格必须一起退回 null；root 读得通就照实返回名单',
+      (caseLocked.system?.users === null && caseLocked.system?.usersAtMs === null)
+        || (Array.isArray(caseLocked.system?.users) && caseLocked.system.users.length === 8),
+      `uid=0，users=${String(caseLocked.system?.users === null ? 'null' : caseLocked.system.users.length)}`)
+  } else {
+    const caseLocked = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [lockedPath] })
+    check('12.14 反向：夹具权限 000（EACCES）→ users null、usersAtMs null（跟「没人登录」分得清），其它字段照常',
+      caseLocked.body.ok === true && caseLocked.system?.users === null && caseLocked.system?.usersAtMs === null
+        && caseLocked.system?.usersTruncated === false
+        && typeof caseLocked.system?.memTotalMiB === 'number' && caseLocked.system.memTotalMiB > 0
+        && typeof caseLocked.system?.cpuPct === 'number' && typeof caseLocked.system?.user === 'string' && caseLocked.system.user !== '',
+      `uid=${String(uid)} users=${JSON.stringify(caseLocked.system?.users ?? null)} mem=${String(caseLocked.system?.memTotalMiB)}MiB`)
+  }
+
+  // 12.15 空文件（0 字节）→ 空数组，不是 null；usersAtMs 有值。
+  const emptyPath = writeUtmpFixture('fixture-empty.utmp', Buffer.alloc(0))
+  const caseEmpty = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [emptyPath] })
+  check('12.15 空文件（0 字节）→ users 是空数组（不是 null）、usersAtMs 是数字、界面显示「当前没人登录」',
+    Array.isArray(caseEmpty.system?.users) && caseEmpty.system.users.length === 0
+      && typeof caseEmpty.system.usersAtMs === 'number' && caseEmpty.system.usersTruncated === false,
+    `users=${JSON.stringify(caseEmpty.system?.users)} usersAtMs=${String(caseEmpty.system?.usersAtMs)}`)
+  // 只有 200 字节（凑不满一条）同样算「拿到了、没人登录」。
+  const stubPath = writeUtmpFixture('fixture-stub.utmp', Buffer.alloc(200, 0x00))
+  const caseStub = await snapshotWithUtmp({ platform: 'linux', utmpPaths: [stubPath] })
+  check('12.15b 反向：文件只有 200 字节（连一条都凑不满）→ 空数组而不是 null',
+    Array.isArray(caseStub.system?.users) && caseStub.system.users.length === 0 && caseStub.body.ok === true,
+    `users=${JSON.stringify(caseStub.system?.users)}`)
+
+  // 12.16 idleS：注入假 stat —— 正常 / 未来 / 设备不存在 / 比登录还早一天以上，四种都验。
+  const idleFixedNow = 1_800_000_000_000
+  const idleSec = Math.floor(idleFixedNow / 1000)
+  const idleBuf = utmpFile([
+    utmpRecord({ user: 'idle-ok', line: 'pts/951', sec: idleSec - 600, pid: 951 }),
+    utmpRecord({ user: 'idle-future', line: 'pts/952', sec: idleSec - 600, pid: 952 }),
+    utmpRecord({ user: 'idle-missing', line: 'pts/953', sec: idleSec - 600, pid: 953 }),
+    utmpRecord({ user: 'idle-ancient', line: 'pts/954', sec: idleSec - 600, pid: 954 }),
+    utmpRecord({ user: 'idle-notty', line: ':1', sec: idleSec - 600, addr: '203.0.113.77', pid: 955 })
+  ])
+  const statCalls = []
+  const idleIo = {
+    readFile: () => idleBuf,
+    stat: path => {
+      statCalls.push(path)
+      if (path === '/dev/pts/951') return { atimeMs: idleFixedNow - 1_234_000 }
+      if (path === '/dev/pts/952') return { atimeMs: idleFixedNow + 300_000 }
+      if (path === '/dev/pts/954') return { atimeMs: (idleSec - 600) * 1000 - 2 * 86_400_000 }
+      const error = new Error(`夹具：${path} 不存在`)
+      error.code = 'ENOENT'
+      throw error
+    }
+  }
+  const caseIdle = await snapshotWithUtmp({
+    platform: 'linux',
+    utmpPaths: ['/fixture/logical/idle-case'],
+    usersIo: idleIo,
+    usersNow: () => idleFixedNow
+  })
+  const usersIdle = usersOf(caseIdle.system)
+  check('12.16 idleS 正向：设备访问时间正常 → idleS = 采集时刻 - atime（手算 1234 秒）',
+    findUser(usersIdle, 'idle-ok')?.idleS === 1234
+      && findUser(usersIdle, 'idle-ok')?.loginAtMs === (idleSec - 600) * 1000
+      && caseIdle.system.usersAtMs === idleFixedNow,
+    `idleS=${String(findUser(usersIdle, 'idle-ok')?.idleS)} usersAtMs=${String(caseIdle.system?.usersAtMs)}`)
+  check('12.16b 反向：atime 在未来 → idleS === null，但 user / tty / from / loginAtMs 都还在',
+    findUser(usersIdle, 'idle-future')?.idleS === null
+      && findUser(usersIdle, 'idle-future')?.tty === 'pts/952'
+      && findUser(usersIdle, 'idle-future')?.loginAtMs === (idleSec - 600) * 1000
+      && findUser(usersIdle, 'idle-future')?.user === 'idle-future',
+    JSON.stringify(findUser(usersIdle, 'idle-future')))
+  check('12.16c 反向：stat 设备失败（ENOENT）→ idleS === null，记录其它字段仍在，且不额外提醒',
+    findUser(usersIdle, 'idle-missing')?.idleS === null
+      && findUser(usersIdle, 'idle-missing')?.tty === 'pts/953'
+      && findUser(usersIdle, 'idle-missing')?.loginAtMs === (idleSec - 600) * 1000
+      && caseIdle.harness.logs.warn.filter(msg => msg.includes('登录名单')).length === 0,
+    `stat 调用 ${String(statCalls.length)} 次：${statCalls.join(' ')}；warn=${JSON.stringify(caseIdle.harness.logs.warn)}`)
+  check('12.16d 反向：atime 比登录时刻还早一整天以上 → 数值不可信，idleS === null',
+    findUser(usersIdle, 'idle-ancient')?.idleS === null,
+    JSON.stringify(findUser(usersIdle, 'idle-ancient')))
+  check('12.16e 反向：终端名不是 pts/N 或 ttyN（比如 :1）就压根不去 stat（少一次无谓的 open），from 仍从地址取',
+    !statCalls.includes('/dev/:1')
+      && findUser(usersIdle, 'idle-notty')?.idleS === null
+      && findUser(usersIdle, 'idle-notty')?.from === '203.0.113.77'
+      && findUser(usersIdle, 'idle-notty')?.tty === ':1',
+    `stat 调用：${statCalls.join(' ')}`)
+
+  // 12.17 名单自己的 5 秒缓存：用注入的读函数数读盘次数 + 注入时钟拨表，不真 sleep。
+  let diskReads = 0
+  const countingIo = {
+    readFile: () => {
+      diskReads += 1
+      return fixtureA
+    },
+    stat: path => {
+      const error = new Error(`夹具：${path} 不存在`)
+      error.code = 'ENOENT'
+      throw error
+    }
+  }
+  let fakeClock = nowMs
+  const fakeNow = () => fakeClock
+  // (a) 界面最快每 0.5 秒点一次，连点 6 次（3 秒）→ 只读盘 1 次。
+  diskReads = 0
+  for (let i = 0; i < 6; i += 1) {
+    collectLoginUsers({ platform: 'linux', paths: ['/fixture/logical/cache-window'], io: countingIo, now: fakeNow })
+    fakeClock += 500
+  }
+  const readsInsideWindow = diskReads
+  check('12.17 名单缓存：0.5 秒一次连采 6 次（3 秒内）→ 实际读盘只 1 次（快照那层 700ms 之外还有这道 5 秒闸）',
+    readsInsideWindow === 1, `6 次调用 → 读盘 ${String(readsInsideWindow)} 次`)
+  // (b) 6 次调用、每次隔 1.1 秒（总跨度 5.5 秒 > 5 秒 TTL）→ 只跨过一次过期窗口 → 读盘 2 次。
+  diskReads = 0
+  fakeClock = nowMs + 60_000
+  for (let i = 0; i < 6; i += 1) {
+    collectLoginUsers({ platform: 'linux', paths: ['/fixture/logical/cache-span'], io: countingIo, now: fakeNow })
+    fakeClock += 1100
+  }
+  const readsAcrossWindow = diskReads
+  check('12.17b 名单缓存：6 次调用跨度 5.5 秒（每次间隔 >1 秒）→ 读盘 1~2 次，不是 6 次',
+    readsAcrossWindow >= 1 && readsAcrossWindow <= 2, `6 次调用 → 读盘 ${String(readsAcrossWindow)} 次`)
+  // (c) 语义反向：每次都隔 5.1 秒（每轮都真过期）→ 必须 6 次都重读，不能假称「缓存生效」。
+  diskReads = 0
+  fakeClock = nowMs + 120_000
+  for (let i = 0; i < 6; i += 1) {
+    collectLoginUsers({ platform: 'linux', paths: ['/fixture/logical/cache-strict'], io: countingIo, now: fakeNow })
+    fakeClock += 5100
+  }
+  const readsExpired = diskReads
+  check('12.17c 反向：每次间隔都超过 5 秒 TTL → 每次都该重读（6 次），缓存不会把数据冻死',
+    readsExpired === 6, `6 次调用 → 读盘 ${String(readsExpired)} 次`)
+  // 12.18 平台：假 darwin / 假 win32 → 三格按「拿不到」处理，其它字段照常。
+  for (const shape of [
+    { platformName: 'darwin', username: 'macuser', machineArch: 'arm64', hostName: 'Mac-Pro', load: [3.5, 2.5, 1.5] },
+    { platformName: 'win32', username: 'winner', machineArch: 'x64', hostName: 'DESKTOP-FAKE', load: [0, 0, 0] }
+  ]) {
+    const fake = makeFakeOs({
+      platformName: shape.platformName, cores: 8, busyPerCore: 40, idlePerCore: 60,
+      totalBytes: 16 * 1024 * 1024 * 1024, freeBytes: 6 * 1024 * 1024 * 1024,
+      up: 4321, username: shape.username, machineArch: shape.machineArch, hostName: shape.hostName,
+      load: shape.load
+    })
+    const shapeCase = await snapshotWithUtmp({ sysInfo: fake, platform: shape.platformName })
+    check(`12.18 假 ${shape.platformName}：users / usersAtMs 都是 null、usersTruncated false，且不读任何 utmp（其它字段照常）`,
+      shapeCase.system?.users === null && shapeCase.system?.usersAtMs === null && shapeCase.system?.usersTruncated === false
+        && shapeCase.system?.user === shape.username && typeof shapeCase.system?.memTotalMiB === 'number' && shapeCase.system.memTotalMiB > 0
+        && shapeCase.system?.platform === shape.platformName && shapeCase.system?.hostname === shape.hostName,
+      `users=${JSON.stringify(shapeCase.system?.users ?? null)} user=${String(shapeCase.system?.user)} mem=${String(shapeCase.system?.memTotalMiB)}MiB`)
+  }
+
+  // 12.19 真实机器对数：lib 的读数 vs 自检自带的独立解码 vs who 的输出。
+  let realBuf = null
+  let realReadErr = null
+  for (const path of ['/run/utmp', '/var/run/utmp']) {
+    try {
+      realBuf = await readFile(path)
+      break
+    } catch (error) {
+      realReadErr = error
+    }
+  }
+  const realSnapshot = await snapshotWithUtmp(undefined)
+  const realList = usersOf(realSnapshot.system)
+  const realDirect = collectLoginUsers({})
+  if (realBuf === null || !Array.isArray(realList)) {
+    warn('12.19 跳过真实机器对数：这台机器读不到登录记录文件，users 是 null', `原因：${String(realReadErr?.code ?? realReadErr?.message ?? realReadErr ?? 'collectLoginUsers 返回 null')}`)
+  } else {
+    const rows = decodeUtmpIndependently(realBuf).filter(row => row.user !== '')
+    const whoMap = new Map()
+    let whoErr = null
+    try {
+      for (const line of execFileSync('who', [], { encoding: 'utf8', timeout: 4000 }).split(/\r?\n/)) {
+        if (line.trim() === '') continue
+        const cols = line.trim().split(/\s+/)
+        // 贪婪匹配：tmux 客户端串里自带括号（tmux(428099).%3），只认最后一对。
+        const fromMatch = /\((.*)\)\s*$/.exec(line)
+        const ttyIndex = cols[1] !== undefined && /^(pts|tty)/.test(cols[1]) ? 1 : 0
+        const user = ttyIndex === 1 ? cols[0] : ''
+        if (user === '') continue
+        whoMap.set(cols[ttyIndex], { user, from: fromMatch === null ? null : fromMatch[1] })
+      }
+    } catch (error) {
+      whoErr = error
+    }
+    console.log(`[INFO] 真实机器 users（共 ${String(realList.length)} 条，采集于 ${new Date(realSnapshot.system.usersAtMs).toISOString()}，truncated=${String(realSnapshot.system.usersTruncated)}）：`)
+    for (const item of realList) {
+      console.log(`[INFO]   ${item.user.padEnd(16)} ${String(item.tty).padEnd(8)} 来自 ${String(item.from).padEnd(18)} 登录 ${item.loginAtMs === null ? '（无）' : new Date(item.loginAtMs).toISOString().padEnd(25)} 闲置 ${item.idleS === null ? '（读不到）' : `${String(Math.round(item.idleS / 60))} 分钟前`}`)
+    }
+    check('12.19 真实机器：条数与用户集合 == 自检自带的独立解码（不是拿 lib 自己对自己）',
+      realList.length === rows.length && sortedUsers(realList) === rows.map(row => row.user).sort().join(' '),
+      `lib ${String(realList.length)} 条：${sortedUsers(realList)}；独立解码 ${String(rows.length)} 条：${rows.map(row => row.user).sort().join(' ')}`)
+    // 按终端名对数：同一个用户可能有好几条会话，按用户名找会串位。
+    const libByTty = new Map()
+    for (const item of realList) {
+      if (item.tty !== null) libByTty.set(item.tty, item)
+    }
+    const fromMismatch = rows.filter(row => row.line !== '').filter(row => {
+      const item = libByTty.get(row.line)
+      if (item === undefined || item.user !== row.user) return true
+      return (item.from ?? null) !== (row.from === '0.0.0.0' ? null : row.from)
+    })
+    check('12.19b 真实机器：逐条 tty / from 与独立解码一致（含 pts/9 的来源地址）',
+      fromMismatch.length === 0,
+      fromMismatch.length === 0 ? `全部 ${String(rows.length)} 条一致：${rows.map(row => `${row.user}@${row.line}←${row.from}`).join(' ')}` : `不一致：${fromMismatch.map(row => `${row.user}/${row.line}→${String(libByTty.get(row.line)?.from)} vs 独立解码 ${row.from}`).join(' ')}`)
+    if (whoErr !== null) {
+      warn('12.19c 跳过 who 对照：这台机器上跑不了 who 命令', `原因：${String(whoErr?.code ?? whoErr?.message ?? whoErr)}`)
+    } else {
+      const whoUsers = [...whoMap.values()].map(entry => entry.user).sort().join(' ')
+      const libUsers = realList.map(item => item.user).sort().join(' ')
+      check('12.19c 真实机器对数（正向）：会话条数与用户集合与 who 完全一致',
+        whoMap.size === realList.length && whoUsers === libUsers,
+        `who ${String(whoMap.size)} 条：${whoUsers}；插件 ${String(realList.length)} 条：${libUsers}`)
+      const whoFromMismatch = [...whoMap.entries()].filter(([tty, entry]) => {
+        const item = realList.find(one => one.tty === tty)
+        if (item === undefined) return true
+        if (entry.from === null) return false
+        return item.from !== entry.from
+      })
+      check('12.19d 真实机器对数：每个会话的来源地址与 who 括号里一致（pts/9 这类远程会话必须对上）',
+        whoFromMismatch.length === 0,
+        whoFromMismatch.length === 0
+          ? `${[...whoMap.keys()].join(' ')} 的地址全对上`
+          : `对不上：${whoFromMismatch.map(([tty, entry]) => `${tty} who=${String(entry.from)} 插件=${String(realList.find(one => one.tty === tty)?.from)}`).join(' ')}`)
+      const pts9 = realList.find(item => item.tty === 'pts/9')
+      if (pts9 === undefined) {
+        warn('12.19e 本机当前没有 pts/9 会话，跳过这一条点名对照', `当前会话：${realList.map(item => item.tty).join(' ')}`)
+      } else {
+        check('12.19e 点名对照：pts/9 的来源地址与 who 一致',
+          pts9.from === (whoMap.get('pts/9')?.from ?? pts9.from),
+          `插件=${String(pts9.from)} who=${String(whoMap.get('pts/9')?.from)}`)
+      }
+    }
+    const numericIdle = realList.filter(item => typeof item.idleS === 'number').length
+    const devPtsOk = existsSync('/dev/pts')
+    check('12.19f 真实机器：闲置时长真的能算出来（stat 终端设备这条路是通的）',
+      numericIdle >= 1 || devPtsOk === false,
+      `${String(numericIdle)} 条有 idleS（/dev/pts ${devPtsOk === true ? '存在' : '不存在'}）`)
+    check('12.19g 真实机器：走路由拿到的名单与直接调 collectLoginUsers() 一致（接线没错）',
+      realDirect.users !== null && sortedUsers(realDirect.users) === sortedUsers(realList)
+        && realSnapshot.system.usersTruncated === realDirect.usersTruncated,
+      `路由 ${String(realList.length)} 条 / 直调 ${String(realDirect.users === null ? 'null' : realDirect.users.length)} 条`)
+  }
+
+  // 12.20 system 的键顺序与新增三格的存在性（界面半按名字取用，不能少）。
+  const shapeSys = realSnapshot.system
+  check('12.20 system 里三个新键都在，位置排在 hostname 之后；老字段一个没少',
+    ['users', 'usersAtMs', 'usersTruncated'].every(key => key in shapeSys)
+      && ['cpuPct', 'cpuCores', 'load1', 'load5', 'load15', 'memTotalMiB', 'memAvailMiB', 'memUsedMiB', 'uptimeS', 'bootAtMs', 'user', 'platform', 'arch', 'hostname'].every(key => key in shapeSys)
+      && Object.keys(shapeSys).slice(-3).join(',') === 'users,usersAtMs,usersTruncated',
+    `键顺序：${Object.keys(shapeSys).join(',')}`)
+  check('12.20b 每条名单项的字段名与类型严格符合契约（user/tty/from/loginAtMs/idleS，多余键一个都不加）',
+    !Array.isArray(shapeSys.users) || shapeSys.users.every(item =>
+      Object.keys(item).sort().join(',') === 'from,idleS,loginAtMs,tty,user'
+        && typeof item.user === 'string' && item.user !== ''
+        && (item.tty === null || typeof item.tty === 'string')
+        && (item.from === null || typeof item.from === 'string')
+        && (item.loginAtMs === null || (Number.isInteger(item.loginAtMs) && item.loginAtMs > 0))
+        && (item.idleS === null || (Number.isInteger(item.idleS) && item.idleS >= 0))),
+    shapeSys.users === null ? 'users=null' : `样例：${JSON.stringify(shapeSys.users[0])}`)
+  const usersBad = findBadValues(shapeSys.users ?? null, 'system.users')
+  check('12.20c 名单里不出现 undefined / NaN / Infinity（JSON 化之后不会变 null 混状态）',
+    usersBad.length === 0, usersBad.slice(0, 4).join(' | '))
+
+  // 清夹具：临时目录一律删掉，仓库里不留东西。
+  cleanupFixtures()
+  const leftover = fixtureDirs.length
+  check('12.21 夹具清理：临时目录全删掉，仓库与临时目录都不留东西',
+    leftover === 0, `剩余待清理目录 ${String(leftover)} 个`)
+
   // ---- 汇总 ---------------------------------------------------------------
   console.log('')
   console.log(`总计 ${String(passed)} 项通过，${String(failed)} 项失败`)
@@ -905,5 +1541,8 @@ async function main() {
 
 main().catch(error => {
   console.error('[FAIL] 自检脚本本身炸了：', error)
+  cleanupFixtures()
   process.exit(1)
 })
+// 中途被 Ctrl-C 打断也别把夹具留在临时目录里。
+process.on('exit', cleanupFixtures)

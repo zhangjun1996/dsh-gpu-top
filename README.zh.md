@@ -3,8 +3,9 @@
 装好后，DSH 网页右侧边栏的首页会多一张「GPU 监控」卡片，点开是一张实时刷新的面板：
 每张显卡的利用率、显存、温度、功耗、风扇，加上「谁在占显存」的进程列表。
 
-显卡数据只来自 `nvidia-smi`（外加 `ps` 补进程用户与完整命令行），整机数据只来自 Node 内置的
-`node:os`（CPU、内存、开机时长、用户名），都不起额外进程、不需要装额外依赖，也不需要 nvitop。
+显卡数据只来自 `nvidia-smi`（外加 `ps` 补进程用户与完整命令行），整机数据来自 Node 内置的
+`node:os`（CPU、内存、开机时长、跑 dsh 的账号），另外在 Linux 上多读一次登录记录文件
+（谁登录在这台机器上）；都不起额外进程、不需要装额外依赖，也不需要 nvitop。
 Linux/macOS/Windows 走同一份代码。没有 NVIDIA 驱动或找不到 `nvidia-smi` 时，面板会显示原因，不会报错弹窗。
 
 ## 面板里有什么
@@ -12,8 +13,13 @@ Linux/macOS/Windows 走同一份代码。没有 NVIDIA 驱动或找不到 `nvidi
 - 顶部：状态点（绿/黄/红/灰）、暂停/继续、刷新间隔（0.5s/1s/2s/5s/10s）、
   排序（卡号 / 显存 / 利用率）、进程表开关、驱动与 CUDA 版本、最后采样时间。
 - 系统区（在卡片区上方，横跨整行）：整机 CPU 一条总条（**不按核拆分**，小字显示核数与 1/5/15 分钟负载）、
-  内存一条（used/total，小字显示可用内存），再加一行 `已开机 3 天 4 小时 · 用户 zhangjun`；
-  悬停可看 `平台 架构 主机名`。两行仪表都带迷你历史曲线。Windows 下没有负载语义就不显示那项。
+  内存一条（used/total，小字显示可用内存），再加一行
+  `已开机 3 天 4 小时 · 在线 3 人：zhangjun、huangmingde、wangdongzhihan`。
+  后半部分是**当前登录在这台主机上的用户**（不是「谁在用 dsh」）：行内最多列 4 个名字，
+  多了收成「…等 N 人」；鼠标悬停在名字上可逐会话看
+  `终端名 · 来源地址 · 登录时间 · 大约闲置多久`。读不到登录记录（非 Linux、没权限）时
+  这一格退回 `运行账号 zhangjun`，绝不会空着。悬停整行可看 `平台 架构 主机名`。
+  两行仪表都带迷你历史曲线。Windows 下没有负载语义就不显示那项。
 - 每张卡一块：利用率、显存 used/total、温度、功耗四行仪表，每行带 nvitop 式迷你历史曲线
   （保留最近 60 个点）。取不到的字段（比如某些卡的风扇、显存温度）显示 `—`。
 - 进程表：PID、用户、显存占用、进程名（悬停看完整命令行）、运行时长，按显存降序，
@@ -135,11 +141,19 @@ git 来源「不列版本」（`installed from Git, which lists no versions`）�
 顶层：`ok` / `backend` / `driver` / `cuda` / `ts` / `system{}` / `gpus[]` / `config{pollMs,showProcesses,allowKill,maxProcesses}`；
 失败时：`ok:false` + `reason` + `ts`（HTTP 仍是 200）。
 
-`system{}` 整机（不拆核，**只用 Node 内置的 `node:os`，不起子进程、不读平台专有文件**，所以 Linux/macOS/Windows 一份代码）：
+`system{}` 整机（不拆核，走 Node 内置的 `node:os`，**不起子进程**，所以 Linux/macOS/Windows 一份代码；
+唯一例外是登录名单要读一次登录记录文件，见下）：
 `cpuPct`（0..100，`os.cpus()` 各核 ticks 相邻两次采样差）`cpuCores` `load1` `load5` `load15`
 （Windows 上 `os.loadavg()` 恒为 0，因此这三项在 win32 下置 `null`）`memTotalMiB` `memUsedMiB`（= total − avail）
 `memAvailMiB`（= `os.freemem()`；Linux 上实测等于 `/proc/meminfo` 的 `MemAvailable`）
-`uptimeS` `bootAtMs`（开机时刻）`user`（`os.userInfo().username`）`platform` `arch` `hostname`。
+`uptimeS` `bootAtMs`（开机时刻）`user`（`os.userInfo().username`，**跑 dsh 的那个账号**）`platform` `arch` `hostname`
+`users`（当前登录在这台主机上的会话数组，或 `null`）`usersAtMs`（名单采集时刻，可能比 `ts` 老最多 5 秒）`usersTruncated`（超过 32 条被截断过）。
+
+`users[]` 每个会话：`user` `tty` `from`（来源：IP，或 `tmux(428099).%3` 这类客户端串）`loginAtMs` `idleS`（大约闲置，秒）。
+只有 Linux 有这份数据（macOS 用 utmpx，偏移与取值都不同；Windows 没有这个文件），读不到就 `users:null`——
+界面据此退回「运行账号 …」，这与「有数据、当前没人登录」（空数组）是两种状态。名单自己带 **5 秒缓存**，
+快照 0.5 秒一轮也不会每轮读盘。闲置取自终端设备文件的访问时间，`relatime` 语义下精度只到小时级，所以界面写「大约」。
+**通过浏览器连进 dsh 网页的人不在这份名单里**——这里只算 SSH／终端登录。
 **没有交换分区字段**：`node:os` 不提供，宁可不显示也不为它留一条平台专用路。
 任一字段读不到就是 `null`；`os.userInfo()` 抛错只让 `user` 变 `null`，不影响其他字段。
 **GPU 整体读取失败（`ok:false`）时也带上 `system`**，界面把系统区画在错误提示之前——驱动出问题时你仍然看得到 CPU 和内存。
@@ -160,13 +174,17 @@ node selfcheck.mjs          # 宿主半：真跑 nvidia-smi，验缓存/有界�
 node selfcheck-client.mjs   # 客户端半：验注册参数、静态渲染、纯函数与 URL 前缀
 ```
 
-当前规模：宿主半 **61 项**（含注入假 `sysInfo`+假平台跑 win32 / darwin 两条路径、`/proc` 字面量必须为 0、
-`userInfo()` 抛错只让 `user` 变空）；客户端半 **43 项**（4 项因本机没有 react/react-dom 明确标 SKIP，
+当前规模：宿主半 **120 项**（含注入假 `sysInfo`+假平台跑 win32 / darwin 两条路径、`/proc` 字面量必须为 0、
+`userInfo()` 抛错只让 `user` 变空；另有登录名单 45 项：自造 utmp 二进制夹具验字段偏移／非登录类型过滤／
+尾部残缺／`tv_sec=0`／两种时间布局／33 条截断／空文件与读不到两种状态／缓存只读一次，并与 `who` 逐条对数）；
+客户端半 **52 项**（4 项因本机没有 react/react-dom 明确标 SKIP，
 不伪造）。两边都带「防假绿」断言：每个 `*Assertions` 函数必须真被调用，注释掉的调用不算。
 
 ## 已知边界
 
 - 只支持 NVIDIA（走 `nvidia-smi`）。
+- 登录名单只有 Linux 有（读 `/run/utmp`，候选 `/var/run/utmp`）：macOS／Windows 不读、界面退回「运行账号」；
+  名单最多 32 条；`idleS` 精度受 `relatime` 限制；tmux／screen 派生会话在登录记录里没有登录时间，显示为空。
 - 整机指标只走 `node:os`，因此：**没有交换分区数据**（不提供就不显示，不留平台专用路）；
   **Windows 上没有负载语义**（`os.loadavg()` 恒为 0，界面直接省略那一段，不显示假的 0）；
   文案语言由宿主 locale 决定，locale 缺失时整机文案走英文（与其余部分同一开关）。
