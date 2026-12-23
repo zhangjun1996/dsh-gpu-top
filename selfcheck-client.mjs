@@ -1500,7 +1500,7 @@ function countGridTracks(value) {
 // （0.8.1 改动＋理由：170px auto-fill 栅格会生成放得下的「空轨道」——用户实拍框 4 的右侧大空白根因；
 // 换成 flex 换行＋卡基宽 200（有进程表 320），同行卡自动长满。旧「窄卡行模板首列 ≥24px」断言随新模板作废——
 // 首列现在是 auto（按内容），改用「解析列数＝该行实际子元素数」这条更强的反查代替，意图（标签不被挤掉）保留。）
-item("自适应宽度静态反查（0.8.1）：flex 换行不留空轨道、行模板列数＝子元素数、数值列不钉下限、宽卡藏条只一处", () => {
+item("自适应宽度静态反查（0.8.1＋bar-always）：flex 换行不留空轨道、行模板列数＝子元素数、数值列不钉下限、进度条不许被任何规则藏掉", () => {
   assert(injectedCss.length > 0, "没拿到注入的 CSS 文本");
   const src = readFileSync(clientPath, "utf8");
   includes(injectedCss, "." + SYS_NS + "-sys{", "缺系统卡样式");
@@ -1519,13 +1519,16 @@ item("自适应宽度静态反查（0.8.1）：flex 换行不留空轨道、行�
   assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*max-width:100%").test(injectedCss), "-card 缺 max-width:100%（不许撑破面板）");
   assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*container-type:inline-size").test(injectedCss), "-card 丢了 container-type:inline-size（卡自身容器查询的地基）");
   assert(new RegExp("\\." + SYS_NS + "-card-hasproc\\{flex:1 1 320px\\}").test(injectedCss), "缺带进程表卡的 -card-hasproc 基宽 320 规则");
-  // B / D1：行模板列数按解析数＝该行实际子元素数（曲线行 4：标签/曲线/条/数值；精简行 3：标签/条/数值；
-  // 窄卡查询藏曲线后两者都 3 列）。幻影列（列数 > 子元素数）必须断掉。
+  // B / D1：行模板列数按解析数＝该行实际子元素数（曲线行 4：标签/条/曲线/数值——bar-always 后条紧跟标签；
+  // 精简行 3：标签/条/数值；窄卡查询藏曲线后两者都 3 列）。幻影列（列数 > 子元素数）必须断掉。
   const rowBase = injectedCss.match(new RegExp("\\." + SYS_NS + "-row\\{display:grid;grid-template-columns:([^;}]+)"));
   const nosBase = injectedCss.match(new RegExp("\\." + SYS_NS + "-row-nos\\{display:grid;grid-template-columns:([^;}]+)"));
   assert(rowBase != null && nosBase != null, "找不到 -row / -row-nos 的基础行模板");
-  assertEqual(countGridTracks(rowBase[1]), 4, "基础 -row 列数（应 4＝曲线行子元素数；多一列＝幻影列白扔宽度）");
+  assertEqual(countGridTracks(rowBase[1]), 4, "基础 -row 列数（应 4＝曲线行子元素数：标签/条/曲线/数值；多一列＝幻影列白扔宽度）");
   assertEqual(countGridTracks(nosBase[1]), 3, "基础 -row-nos 列数（应 3＝精简行子元素数）");
+  // 数值列（末列）必须保持按内容：谁把它改回固定宽（96px 那种钉死）就在这里红
+  assert(/max-content$/.test(rowBase[1].trim()), "基础 -row 末列不是 max-content（数值列又被钉成固定宽度）");
+  assert(/max-content$/.test(nosBase[1].trim()), "基础 -row-nos 末列不是 max-content（数值列又被钉成固定宽度）");
   const cardQ = cardQueryBlock(injectedCss);
   assert(cardQ != null, "没有卡片自身容器查询（@container (max-width: 280px)）");
   const rowQ = cardQ.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:([^;}]+)"));
@@ -1549,13 +1552,12 @@ item("自适应宽度静态反查（0.8.1）：flex 换行不留空轨道、行�
   for (const hay of [[src, "源码"], [injectedCss, "注入 CSS"]]) {
     assert(!new RegExp("\\." + SYS_NS + "-sysval\\{[^}]*min-width:7\\d+px").test(hay[0]), hay[1] + "里 -sysval 又钉出 min-width:7xpx");
   }
-  // C4 / D5：宽卡（>280）藏曲线行的条——全 CSS 里 meter display:none 只有这一处，且必须走 -row-curve 标记类；
-  // 精简行（-row-nos）没有标记类，任何宽度都不会被这条误伤；窄卡查询里绝不许出现 meter 隐藏。
-  const wideQ = wideQueryBlock(injectedCss);
-  assert(wideQ != null, "缺宽卡藏条规则（@container (min-width: 281px)）");
-  includes(wideQ, "." + SYS_NS + "-row-curve ." + SYS_NS + "-meter{display:none}", "宽卡规则没走 -row-curve 标记（会误伤精简行的条）");
-  assertEqual((injectedCss.match(new RegExp("\\." + SYS_NS + "-meter\\{display:none\\}", "g")) || []).length, 1, "meter{display:none} 不止一处（只许宽卡＋曲线行这一处）");
-  includes(cardQ, "." + SYS_NS + "-spark{display:none}", "窄卡没把迷你曲线让位出去");
+  // bar-always 翻转（0.8.2，理由：用户实拍反馈「非精简模式没有状态条了」，要求进度条任何模式任何宽度都在）——
+  // 0.8.1 的「宽卡（>280px）藏条、只留曲线」整条作废：281 查询块不许再出现，全 CSS 里 meter display:none 必须恰好 0 处。
+  // （旧断言「这条规则必须存在且恰好一处」按语义翻转成「必须 0 处」，不是删断言。）
+  assertEqual(wideQueryBlock(injectedCss), null, "@container (min-width: 281px) 藏条块又回来了（0.8.2 用户定案：条常驻，曲线只是够宽时额外出现）");
+  assertEqual((injectedCss.match(new RegExp("\\." + SYS_NS + "-meter\\{display:none\\}", "g")) || []).length, 0, "-meter{display:none} 又出现了（进度条不许被任何规则藏掉）");
+  includes(cardQ, "." + SYS_NS + "-spark{display:none}", "窄卡没把迷你曲线让位出去（曲线让位、条留下）");
   assert(!cardQ.includes("-meter{display:none}"), "窄卡查询里藏了进度条（窄卡必须留条，不能只剩标签和数字）");
   // 窄卡条下限 28px：20(标签) + 28(条) + 118(最长常见数值 18ch) + 2×6(列距) + 18(卡边框内边距) = 196 ≤ 卡下限 200，留 4px
   assert(/minmax\(28px,1fr\)/.test(rowQ[1]) && /minmax\(28px,1fr\)/.test(nosQ[1]), "窄卡条下限不是 28px（280 阈值的算法要求 196≤200 不撑破卡）");
@@ -1577,8 +1579,9 @@ item("进程表溢出兜底静态反查（proc-overflow）：窄卡藏时长列�
   const timeQ = atBlock(injectedCss, "@container (max-width: 360px)");
   assert(timeQ != null, "缺窄卡藏时长列的容器查询（@container (max-width: 360px)）");
   includes(timeQ, "." + SYS_NS + "-col-time{display:none}", "360 查询里没把时长列让位出去");
+  // 宽卡查询不许藏时长列（bar-always 后 281 块已整体删除——不存在也算满足；若将来加回宽卡规则，仍不许带 -col-time）
   const wideQ = wideQueryBlock(injectedCss);
-  assert(wideQ != null && !wideQ.includes("-col-time"), "宽卡查询里也藏了时长列（宽卡应当保留）");
+  assert(wideQ == null || !wideQ.includes("-col-time"), "宽卡查询里也藏了时长列（宽卡应当保留）");
   assertEqual((injectedCss.match(new RegExp("\\." + SYS_NS + "-col-time\\{display:none\\}", "g")) || []).length, 1, "-col-time{display:none} 不止一处（宽卡必须留时长列）");
   // 源码里的类名片段长这样："." + NS + "-procs{…}——所以源码侧按引号开头的片段找，注入 CSS 侧按完整类名找
   assert(new RegExp('"-procs\\{[^}]*overflow-x:auto').test(src), "源码里 -procs 没有 overflow-x:auto（长内容会把卡撑破）");
@@ -1995,6 +1998,13 @@ function rowStructureAssertions(render, label) {
   assertEqual(countOf(detail, 'class="' + SYS_NS + '-meter"'), countOf(detail, curveCls) + countOf(detail, nosCls), label + "：详细模式不是每行都有 -meter（宽卡藏条靠 CSS，不靠不渲染）");
   assertEqual(countOf(lean, 'class="' + SYS_NS + '-spark"'), countOf(lean, curveCls), label + "：精简模式曲线节点数≠带标记行数");
   assertEqual(countOf(lean, 'class="' + SYS_NS + '-meter"'), countOf(lean, curveCls) + countOf(lean, nosCls), label + "：精简模式不是每行都有 -meter（窄卡藏曲线后必须有条顶上）");
+  // bar-always 子元素顺序成对：带曲线的行里进度条排在曲线之前（条紧跟标签）；精简行必须有条、无曲线
+  const curveRow = String(render(internals.GaugeRow, { label: "CPU", pct: 50, tone: "ok", value: "50%", spark: true, min: 0, max: 100, data: [10, 20, 30] }));
+  const meterAt = curveRow.indexOf('class="' + SYS_NS + '-meter"');
+  const sparkAt = curveRow.indexOf('class="' + SYS_NS + '-spark"');
+  assert(meterAt >= 0 && sparkAt >= 0 && meterAt < sparkAt, label + "：带曲线的行里进度条没排在曲线之前（条要紧跟标签）");
+  const nosRow = String(render(internals.GaugeRow, { label: "GPU", pct: 10, tone: "ok", value: "10%", spark: false }));
+  assert(nosRow.indexOf('class="' + SYS_NS + '-spark"') < 0 && nosRow.indexOf('class="' + SYS_NS + '-meter"') >= 0, label + "：精简行没条或画了曲线（spark:false 只许少曲线、不许少条）");
   // 列数＝子元素数的成对（结构侧）：每行恰好一个标签与一个数值 → 标签/数值个数＝行数
   assertEqual(countOf(detail, 'class="' + SYS_NS + '-label"'), countOf(detail, curveCls) + countOf(detail, nosCls), label + "：每行一个标签的约定破了（行数与标签数不符）");
   assertEqual(countOf(detail, 'class="' + SYS_NS + '-val'), countOf(detail, curveCls) + countOf(detail, nosCls), label + "：每行数值的约定破了（行数与数值数不符）");

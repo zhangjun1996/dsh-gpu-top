@@ -36,8 +36,9 @@ explains why instead of erroring.
   Hovering a system card shows `platform arch hostname`. Both
   system meters carry sparklines. On Windows there is no load-average semantics, so that part is simply
   omitted.
-- One card per GPU: utilization, VRAM used/total, temperature and power rows, each with an
-  nvitop-style sparkline (last 60 samples). Fields the driver reports as `[N/A]` render as `—`.
+- One card per GPU: utilization, VRAM used/total, temperature and power rows, each with a meter bar
+  and — in cards wider than 280px — an nvitop-style sparkline (last 60 samples). Fields the driver
+  reports as `[N/A]` render as `—`.
 - Process table: PID, user, VRAM, process name (hover for the full command line), runtime,
   sorted by VRAM, capped at 30 rows per GPU by default.
   The **user column is shown even in narrow panels** (such as the bottom bar). **Columns size to
@@ -50,9 +51,10 @@ explains why instead of erroring.
   can click it without scrolling first.
 - **The rows inside a card size to their content too** (0.8.1): labels and values are never pinned to
   fixed widths, and **the meter bar takes all the remaining width** (measured: 124–136px wide in a
-  433px panel, 188–200px in a 1669px tab; it used to be 24–53px). In cards narrower than 280px the
-  **bar replaces the sparkline**, wider cards do the opposite — so at any width the row always shows a
-  visible gauge, never just a number.
+  433px panel, 188–200px in a 1669px tab; it used to be 24–53px). **The bar is shown in every mode and
+  at every width** (since 0.8.2, restored in detailed mode at the user's request); cards wider than
+  280px additionally show a sparkline **after** the bar (fixed 56px), and narrower cards drop only the
+  sparkline — a row never ends up as "just a number".
 - **Kill** button: clicking turns the row into an inline confirmation first
   (SIGTERM or SIGKILL). Only processes the current user may signal can be killed;
   anything else reports the reason (for example an EUID mismatch on a root-owned process).
