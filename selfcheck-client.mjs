@@ -1424,6 +1424,318 @@ item("窄屏样式：注入的 CSS 里系统区有收拢规则", () => {
   return true;
 });
 
+// ------------------------------------------ 5a2. 「用户」列不藏 + 精简显示（正反成对）
+
+/**
+ * 静态反查（要求 1）：
+ * - 「用户」列不许被窄容器 / 窄窗口任何规则藏掉：源码与注入 CSS 里 -col-user 后跟 display:none 必须 0 处；
+ * - 窄规则里进程名与用户格必须带 max-width + 省略号，进程表走 table-layout:fixed（防「没藏列但横向溢出」）；
+ * - 容器块之外（宽面板）不许出现任何 -col-user / -user 规则：宽面板行为必须与老版本一致。
+ */
+function narrowUserColStaticAssertions(css, src) {
+  const hideRe = /-col-user\s*\{[^}]*display\s*:\s*none/g;
+  assertEqual((src.match(hideRe) || []).length, 0, "源码里「用户」列又被 display:none 藏掉了");
+  assertEqual((css.match(hideRe) || []).length, 0, "注入 CSS 里「用户」列又被 display:none 藏掉了");
+  assert(!/@media[^{]*\{[^}]*-col-user/.test(css), "@media 窄窗口规则里还残留 -col-user（老版本第二处藏列没删干净）");
+  const cq = containerBlock(css);
+  assert(cq != null, "没有 @container dshgp 规则");
+  assert(/\.dsh-gpu-top-col-user\{width:\d+px\}/.test(cq), "窄规则没给「用户」列定宽上限（列宽总和无约束）");
+  assert(/\.dsh-gpu-top-user\{max-width:\d+px;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/.test(cq), "窄规则里用户格没有 max-width＋省略号（长用户名会溢出）");
+  assert(/\.dsh-gpu-top-name\{max-width:\d+px;[^}]*text-overflow:ellipsis/.test(cq), "窄规则里进程名没有 max-width＋省略号（长进程名会溢出）");
+  assert(/\.dsh-gpu-top-table\{table-layout:fixed\}/.test(cq), "窄规则没把进程表改成 table-layout:fixed（窄容器列宽会溢出）");
+  const outside = css.replace(cq, "");
+  assert(!/-col-user\s*\{/.test(outside), "容器块之外出现 -col-user 规则（宽面板行为被改了）");
+  assert(!/\.dsh-gpu-top-user\{/.test(outside), "容器块之外开始截用户格（宽面板行为被改了）");
+  // 窄规则里进程名仍在（只是缩短），不许把进程名列也藏掉
+  assert(!new RegExp("\\.dsh-gpu-top-name\\{[^}]*display\\s*:\\s*none").test(cq), "窄规则把进程名也 display:none 了");
+  return true;
+}
+
+item("用户列静态反查：两处窄规则 display:none 都算 0 处，且窄规则有定宽＋省略号", () => {
+  assert(injectedCss.length > 0, "没拿到注入的 CSS 文本");
+  return narrowUserColStaticAssertions(injectedCss, readFileSync(clientPath, "utf8"));
+});
+
+/**
+ * 精简开关存储反查（要求 2）：默认 false；true 往返；脏值回落 false；
+ * 老键 dsh-gpu-top:prefs 的既有数据照旧读出、写精简不写坏老结构；
+ * 页签键与底栏键互不覆盖（各写一次后两个键都对）。
+ */
+function minimalStorageAssertions() {
+  const tabKey = internals.MINIMAL_KEY_TAB;
+  const bottomKey = internals.MINIMAL_KEY_BOTTOM;
+  const oldKey = "dsh-gpu-top:prefs";
+  assertEqual(tabKey, "dsh-gpu-top:minimal.tab", "页签精简键名（注释与自检按这个核对）");
+  assertEqual(bottomKey, "dsh-gpu-top:minimal.bottom", "底栏精简键名");
+  assert(tabKey !== bottomKey, "两个挂载位置共用同一个存储键（页签与底栏会互相覆盖）");
+  const savedTab = fakeLocalStorage.getItem(tabKey);
+  const savedBottom = fakeLocalStorage.getItem(bottomKey);
+  const savedOld = fakeLocalStorage.getItem(oldKey);
+  try {
+    fakeLocalStorage.removeItem(tabKey);
+    fakeLocalStorage.removeItem(bottomKey);
+    // 默认关（详细视图）
+    assertEqual(internals.loadMinimal(tabKey), false, "没存过时 loadMinimal 默认值");
+    assertEqual(internals.loadPrefs(tabKey).minimal, false, "没存过时 loadPrefs().minimal 默认值");
+    assertEqual(internals.mergePrefs(null).minimal, false, "mergePrefs(null).minimal 默认值");
+    // 往返：写 true 再读回 true
+    internals.saveMinimal(tabKey, true);
+    assertEqual(fakeLocalStorage.getItem(tabKey), "true", "saveMinimal(true) 写入原文");
+    assertEqual(internals.loadMinimal(tabKey), true, "true 往返");
+    internals.saveMinimal(tabKey, false);
+    assertEqual(fakeLocalStorage.getItem(tabKey), "false", "saveMinimal(false) 写入原文");
+    assertEqual(internals.loadMinimal(tabKey), false, "false 往返");
+    // 脏值一律回落 false，不抛错（"yes"/1/{}/null 是点名的四类）
+    for (const junk of ["yes", 1, {}, null, "TRUE", "true ", ""]) {
+      fakeLocalStorage.map.set(tabKey, junk);
+      assertEqual(internals.loadMinimal(tabKey), false, "loadMinimal 脏值 " + String(junk));
+      assertEqual(internals.loadPrefs(tabKey).minimal, false, "loadPrefs 脏 minimal 值 " + String(junk));
+    }
+    // 老键数据照旧读出（old-only 数据：只有老字段，外加一个未知键）
+    fakeLocalStorage.map.set(oldKey, JSON.stringify({ pollMs: 2000, sort: "util", showProcesses: true, weird: "?" }));
+    const got = internals.loadPrefs(tabKey);
+    assertEqual(got.pollMs, 2000, "老键 pollMs 没照旧读出");
+    assertEqual(got.sort, "util", "老键 sort 没照旧读出");
+    assertEqual(got.showProcesses, true, "老键 showProcesses 没照旧读出");
+    assertEqual(got.paused, false, "老键缺 paused 时应回落默认 false");
+    // 写一次精简：老键结构不被写坏（仍只有老四字段，minimal 不进老键）
+    fakeLocalStorage.map.set(tabKey, "true");
+    internals.savePrefs({ pollMs: 2000, sort: "util", showProcesses: true, minimal: true }, tabKey);
+    const back = JSON.parse(String(fakeLocalStorage.getItem(oldKey)));
+    assertEqual(back.pollMs, 2000, "写精简后老键 pollMs 被改");
+    assertEqual(back.sort, "util", "写精简后老键 sort 被改");
+    assertEqual(back.showProcesses, true, "写精简后老键 showProcesses 被改写");
+    assert(back.paused === false, "写精简后老键 paused 丢了默认");
+    assert(!("minimal" in back), "minimal 被塞进老键（写坏老结构）");
+    assertEqual(internals.loadMinimal(tabKey), true, "savePrefs 没把精简写到本挂载位置的键");
+    // 老键里混进 minimal（脏数据）也不许冒充位置键
+    fakeLocalStorage.map.set(oldKey, JSON.stringify({ pollMs: 1000, sort: "index", showProcesses: true, minimal: true }));
+    fakeLocalStorage.map.set(tabKey, "false");
+    assertEqual(internals.loadPrefs(tabKey).minimal, false, "老键里混进的 minimal 冒充了位置键");
+    // 两个位置互不覆盖：各写一次后两个键都对；动一边不动另一边
+    internals.saveMinimal(tabKey, true);
+    internals.saveMinimal(bottomKey, true);
+    assertEqual(fakeLocalStorage.getItem(tabKey), "true", "写底栏键时页签键被覆盖");
+    assertEqual(fakeLocalStorage.getItem(bottomKey), "true", "底栏键没写对");
+    internals.saveMinimal(tabKey, false);
+    assertEqual(internals.loadMinimal(tabKey), false, "页签关精简失败");
+    assertEqual(internals.loadMinimal(bottomKey), true, "页签侧写入把底栏那份改了");
+    internals.savePrefs({ pollMs: 1000, sort: "index", showProcesses: true, minimal: true }, bottomKey);
+    assertEqual(internals.loadMinimal(bottomKey), true, "savePrefs 走底栏键没写对");
+    assertEqual(internals.loadMinimal(tabKey), false, "savePrefs(底栏) 把页签那份覆盖了");
+    return true;
+  } finally {
+    if (savedTab == null) fakeLocalStorage.removeItem(tabKey); else fakeLocalStorage.map.set(tabKey, savedTab);
+    if (savedBottom == null) fakeLocalStorage.removeItem(bottomKey); else fakeLocalStorage.map.set(bottomKey, savedBottom);
+    if (savedOld == null) fakeLocalStorage.removeItem(oldKey); else fakeLocalStorage.map.set(oldKey, savedOld);
+  }
+}
+
+item("精简存储：默认 false、true 往返、脏值回落、老键不写坏、页签/底栏互不覆盖", () => minimalStorageAssertions());
+
+/**
+ * 精简渲染成对反查（要求 4/5/6）：同一份快照下——
+ * 正向（精简）：温度/功耗/显存标签与读数都不出现；卡里不留迷你曲线；进程表不出现（即便 showProcesses:true）；
+ * 反向（详细）：这些全出现；两种模式下 CPU 条、内存条、「已开机 + 在线 N 人」都在；
+ * 顶栏（ControlBar）：详细有驱动/CUDA/最后采样，精简三样都藏，「精简」开关本身两模式都在且能勾。
+ */
+function minimalRenderAssertions(render, label) {
+  const t = makeT("zh");
+  const sysUsers = { ...systemMeta, users: [{ user: "alice", tty: null, from: null, loginAtMs: null, idleS: null }], usersAtMs: null, usersTruncated: false };
+  const snapS = { ...snapshot, system: sysUsers };
+  const basePrefs = { pollMs: 1000, paused: false, sort: "index", showProcesses: true };
+  const detail = render(internals.GpuPanel, { ...panelProps, snapshot: snapS, prefs: { ...basePrefs, minimal: false } });
+  const lean = render(internals.GpuPanel, { ...panelProps, snapshot: snapS, prefs: { ...basePrefs, minimal: true } });
+  assert(typeof detail === "string" && typeof lean === "string", label + "：渲染结果不是字符串");
+  assert(detail !== lean, label + "：精简与详细渲染一模一样（开关没牙齿）");
+  // 反向对照（详细）：温度/功耗/显存行、曲线、进程表全在
+  includes(detail, ">" + t("temp") + "<", label + "：详细模式缺温度行标签");
+  includes(detail, ">" + t("power") + "<", label + "：详细模式缺功耗行标签");
+  includes(detail, ">" + t("mem") + "<", label + "：详细模式缺显存行标签");
+  assertEqual(countOf(detail, SYS_NS + "-spark"), 18, label + "：详细模式迷你曲线个数（期望 4 卡 ×4 行 + 系统区 2 条）");
+  assertEqual(countOf(detail, 'class="' + SYS_NS + '-table"'), 4, label + "：详细模式进程表个数");
+  assertEqual(countOf(detail, SYS_NS + "-row-nos"), 0, label + "：详细模式出现了无曲线行布局");
+  // 正向（精简）：三行标签与读数都不出现；进程表不出现（showProcesses 仍是 true）
+  assert(!lean.includes(">" + t("temp") + "<"), label + "：精简模式仍出现温度标签");
+  assert(!lean.includes(">" + t("power") + "<"), label + "：精简模式仍出现功耗标签");
+  assert(!lean.includes(">" + t("mem") + "<"), label + "：精简模式仍出现显存标签");
+  assert(!lean.includes("℃"), label + "：精简模式仍出现温度读数（℃）");
+  assert(!lean.includes(" W<"), label + "：精简模式仍出现功耗读数（W）");
+  assertEqual(countOf(lean, SYS_NS + "-spark"), 2, label + "：精简模式迷你曲线个数（应只剩系统区 2 条）");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-table"'), 0, label + "：精简模式（showProcesses:true）仍画了进程表");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-procs"'), 0, label + "：精简模式仍画了进程表容器");
+  // 精简模式卡片本体：4 张卡都在、只留利用率一行（无曲线布局 -row-nos），卡名与状态徽标保留
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-card"'), 4, label + "：精简模式卡块数");
+  assertEqual(countOf(lean, ">" + t("util") + "<"), 4, label + "：精简模式利用率行标签个数");
+  assertEqual(countOf(lean, SYS_NS + "-row-nos"), 4, label + "：精简模式利用率行没用无曲线布局（-row-nos）");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-row"'), 2, label + "：精简模式卡里残留带曲线的仪表行（2 只许是系统区的）");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-meter"'), 6, label + "：精简模式进度条个数（4 卡利用率 + 系统区 2 条）");
+  includes(lean, "RTX 4090", label + "：精简模式卡名丢了");
+  includes(lean, "P0", label + "：精简模式卡上状态徽标丢了");
+  // 系统区两种模式都在：CPU 条、内存条、已开机 + 「在线 1 人：alice」
+  for (const pair of [[detail, "详细"], [lean, "精简"]]) {
+    const part = sysSlice(pair[0]);
+    assert(part != null, label + "：" + pair[1] + "模式系统区没了");
+    includes(String(part), ">CPU<", label + "：" + pair[1] + "模式缺 CPU 条");
+    includes(String(part), ">" + t("sysMem") + "<", label + "：" + pair[1] + "模式缺内存条");
+    includes(String(part), "已开机", label + "：" + pair[1] + "模式缺已开机那一行");
+    includes(String(usersInlineOf(pair[0])), t("online", { n: 1, names: "alice" }), label + "：" + pair[1] + "模式缺「在线 1 人」那一行");
+  }
+  // 顶栏小字（ControlBar）：详细有驱动/CUDA/最后采样；精简三样都藏；「已暂停」两种模式都留着
+  const barOf = (prefs) => render(internals.ControlBar, { snapshot, prefs, failures: 0, t, setPrefs: () => {} });
+  const barDetail = barOf({ ...basePrefs, minimal: false });
+  const barLean = barOf({ ...basePrefs, minimal: true });
+  includes(barDetail, t("driver") + " 580.126.09", label + "：详细顶栏缺驱动版本");
+  includes(barDetail, "CUDA 13.0", label + "：详细顶栏缺 CUDA 版本");
+  includes(barDetail, t("lastSample") + " ", label + "：详细顶栏缺最后采样段");
+  assert(!barLean.includes("580.126.09"), label + "：精简顶栏仍显示驱动版本");
+  assert(!barLean.includes("CUDA 13.0"), label + "：精简顶栏仍显示 CUDA 版本");
+  assert(!barLean.includes(t("lastSample")), label + "：精简顶栏仍显示最后采样");
+  // 开关排完整：暂停 + 两个下拉 + 两个复选框（进程表、精简），两种模式都能点到（窄面板靠 flex-wrap 换行）
+  for (const bar of [barDetail, barLean]) {
+    assertEqual(countOf(bar, "<select"), 2, label + "：顶栏下拉个数变了");
+    assertEqual(countOf(bar, 'type="checkbox"'), 2, label + "：顶栏复选框个数（进程表 + 精简）");
+    includes(bar, t("pause"), label + "：顶栏缺暂停按钮");
+    includes(bar, t("showProcesses"), label + "：顶栏缺进程表开关");
+    includes(bar, t("minimal"), label + "：顶栏缺「精简」开关");
+  }
+  // 精简复选框状态：true → 第二个 checkbox 带 checked；false → 不带（checked 属性顺序不敏感，只看标签内）
+  const inputsOf = (m) => String(m).match(/<input[^>]*type="checkbox"[^>]*/g) || [];
+  assertEqual(inputsOf(barLean).length, 2, label + "：顶栏 input 标签解析个数");
+  assert(/checked/.test(inputsOf(barLean)[1]), label + "：精简打开时精简复选框没勾上");
+  assert(!/checked/.test(inputsOf(barDetail)[1]), label + "：精简关闭时精简复选框不该带 checked");
+  const barPaused = barOf({ ...basePrefs, paused: true, minimal: true });
+  includes(barPaused, t("paused"), label + "：精简模式把「已暂停」也藏了（不在隐藏清单里）");
+  assert(!barPaused.includes(t("driver")), label + "：精简＋暂停时驱动小字又出现了");
+  // 要求 6 的存储侧：开精简后落盘，存储里 showProcesses 仍是 true，精简只落本位置键
+  const oldKey = "dsh-gpu-top:prefs";
+  const savedOld = fakeLocalStorage.getItem(oldKey);
+  try {
+    fakeLocalStorage.map.set(oldKey, JSON.stringify({ pollMs: 1000, paused: false, sort: "index", showProcesses: true }));
+    internals.savePrefs({ pollMs: 1000, paused: false, sort: "index", showProcesses: true, minimal: true }, internals.MINIMAL_KEY_TAB);
+    const back = JSON.parse(String(fakeLocalStorage.getItem(oldKey)));
+    assertEqual(back.showProcesses, true, label + "：开精简把存储里的 showProcesses 改写了");
+    assertEqual(internals.loadMinimal(internals.MINIMAL_KEY_TAB), true, label + "：精简没落到本位置键");
+    // 关掉精简再落盘：进程表开关原值仍在（详细模式下进程表照旧出现，上面 detail 已证）
+    internals.savePrefs({ pollMs: 1000, paused: false, sort: "index", showProcesses: true, minimal: false }, internals.MINIMAL_KEY_TAB);
+    assertEqual(internals.loadMinimal(internals.MINIMAL_KEY_TAB), false, label + "：关精简没写回本位置键");
+    assertEqual(JSON.parse(String(fakeLocalStorage.getItem(oldKey))).showProcesses, true, label + "：关精简时把 showProcesses 弄丢了");
+  } finally {
+    if (savedOld == null) fakeLocalStorage.removeItem(oldKey); else fakeLocalStorage.map.set(oldKey, savedOld);
+    fakeLocalStorage.removeItem(internals.MINIMAL_KEY_TAB);
+    fakeLocalStorage.removeItem(internals.MINIMAL_KEY_BOTTOM);
+  }
+  return true;
+}
+
+item("精简渲染：卡只留利用率、进程表不画、顶栏三小段藏、系统区两模式都在（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return minimalRenderAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("精简渲染：同上（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? minimalRenderAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
+/**
+ * 用户列渲染反查（要求 7）：表头含「用户」（en: User）；user:null 那格是 —（不空白、不 undefined）；
+ * 被截断的用户名/进程名在单元格 title 里给全；表头顺序与列数不变。
+ */
+function userColRenderAssertions(render, label) {
+  const tZh = makeT("zh");
+  const tEn = makeT("en");
+  const markup = render(internals.GpuPanel, { ...panelProps });
+  includes(markup, ">" + tZh("colUser") + "<", label + "：中文表头没有「用户」列");
+  assert(countOf(markup, SYS_NS + "-col-user") >= 5, label + "：-col-user 出现个数可疑（表头 + 每个进程行都该有）");
+  assert(countOf(markup, 'class="' + SYS_NS + '-user"') >= 3, label + "：进程用户格 span 个数不足（夹具里有 3 个进程）");
+  // user:null（夹具 pid 222）那一格显示 —，不许空白、不许 undefined / null 字样
+  assert(/<span class="dsh-gpu-top-user">—<\/span>/.test(markup), label + "：user:null 的格子没有 —");
+  assert(!/class="dsh-gpu-top-user">(undefined|null)<\/span>/.test(markup), label + "：用户格出现 undefined/null 字样");
+  // 英文表头
+  const enMarkup = render(internals.GpuPanel, { ...panelProps, t: tEn });
+  includes(enMarkup, ">User<", label + "：英文表头没有 User 列");
+  // 悬停 title 给全：超长用户名整名必须在 td 的 title 里；完整 cmdline 也必须在
+  const longUser = "wangdongzhihan_extremely_long_login";
+  const pt = render(internals.ProcessTable, {
+    processes: [{ pid: 999, user: longUser, name: "python", cmdline: "/usr/bin/python train.py --slow", rssMiB: 1, uptimeS: 60, memMiB: 100 }],
+    limit: 30,
+    t: tZh,
+    killState: {},
+    allowKill: true,
+    confirmPid: null,
+    onRequest: () => {},
+    onAsk: () => {},
+    onCancel: () => {}
+  });
+  includes(pt, 'title="' + longUser + '"', label + "：超长用户名截断后 title 没给全名");
+  includes(pt, 'title="/usr/bin/python train.py --slow"', label + "：进程名截断后 title 没给完整 cmdline");
+  // 表头顺序与列数不许变（不新增/删除列）
+  const heads = String(markup).match(/<th[^>]*>([^<]*)<\/th>/g) || [];
+  assert(heads.length >= 6 && heads.length % 6 === 0, label + "：表头个数不是 6 的整数倍（列数变了）：" + heads.length);
+  const firstTable = heads.slice(0, 6).map((th) => th.replace(/<[^>]*>/g, "")).join("|");
+  assertEqual(firstTable, [tZh("colPid"), tZh("colUser"), tZh("colMem"), tZh("colName"), tZh("colUptime"), tZh("colKill")].join("|"), label + "：表头顺序/列名变了");
+  return true;
+}
+
+item("用户列渲染：表头有用户/User、null 格是 —、截断有 title、列序不变（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return userColRenderAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("用户列渲染：同上（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? userColRenderAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
+/**
+ * 两个挂载位置各读各的精简键（要求 3）：假存储里只把页签那份设 true、底栏那份不设 →
+ * 页签挂载渲染成精简（驱动/最后采样小字没了、精简复选框勾上），底栏挂载仍是详细（小字都在、复选框没勾），
+ * 两份渲染必须不同。
+ */
+function minimalTwoMountsAssertions(render, label) {
+  const t = makeT("zh");
+  const tabKey = internals.MINIMAL_KEY_TAB;
+  const bottomKey = internals.MINIMAL_KEY_BOTTOM;
+  const savedTab = fakeLocalStorage.getItem(tabKey);
+  const savedBottom = fakeLocalStorage.getItem(bottomKey);
+  try {
+    fakeLocalStorage.setItem(tabKey, "true");
+    fakeLocalStorage.removeItem(bottomKey);
+    const ctxLite = { locale: { getSnapshot: () => ({ active: "zh-CN" }) }, on: () => () => {} };
+    const tabMarkup = render(internals.GpuTabBody, { ctx: ctxLite, useTabInfo: () => ({ tab: { visible: false, signal: undefined } }), minimalKey: tabKey });
+    const bottomMarkup = render(internals.GpuBottomTab, { ctx: ctxLite, visible: true });
+    assert(typeof tabMarkup === "string" && tabMarkup.length > 0, label + "：页签挂载渲染为空");
+    assert(typeof bottomMarkup === "string" && bottomMarkup.length > 0, label + "：底栏挂载渲染为空");
+    assert(tabMarkup !== bottomMarkup, label + "：页签(精简)与底栏(详细)渲染完全相同（精简没按挂载位置生效）");
+    // 页签那份：精简生效（顶栏小字三段没了）
+    assert(!tabMarkup.includes(t("driver")), label + "：页签那份没进精简（驱动小字还在）");
+    assert(!tabMarkup.includes(t("lastSample")), label + "：页签那份没进精简（最后采样还在）");
+    // 底栏那份：不受页签那份影响，仍是详细
+    includes(bottomMarkup, t("driver"), label + "：底栏那份被页签的精简带跑了（驱动小字没了）");
+    includes(bottomMarkup, t("lastSample"), label + "：底栏那份缺最后采样（不该被精简）");
+    const inputsOf = (m) => String(m).match(/<input[^>]*type="checkbox"[^>]*/g) || [];
+    assertEqual(inputsOf(tabMarkup).length, 2, label + "：页签挂载顶栏复选框个数");
+    assertEqual(inputsOf(bottomMarkup).length, 2, label + "：底栏挂载顶栏复选框个数");
+    assert(/checked/.test(inputsOf(tabMarkup)[1]), label + "：页签的精简复选框没勾上（存储 true 没读进来）");
+    assert(!/checked/.test(inputsOf(bottomMarkup)[1]), label + "：底栏的精简复选框不该勾上（读了页签那份？）");
+    return true;
+  } finally {
+    if (savedTab == null) fakeLocalStorage.removeItem(tabKey); else fakeLocalStorage.map.set(tabKey, savedTab);
+    if (savedBottom == null) fakeLocalStorage.removeItem(bottomKey); else fakeLocalStorage.map.set(bottomKey, savedBottom);
+  }
+}
+
+item("精简按位置各存各的：页签 true、底栏没设 → 页签精简、底栏详细（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return minimalTwoMountsAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("精简按位置各存各的：同上（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? minimalTwoMountsAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
 // ------------------------------------------------ 5b. 底栏包装组件与轮询门
 
 /**
@@ -1884,13 +2196,19 @@ item("fmtUptime 单位来自字典 + uptimeSecondsOf 护栏", () => {
   return true;
 });
 item("mergePrefs 吃垃圾数据回落默认", () => {
-  const def = { pollMs: 1000, paused: false, sort: "index", showProcesses: true };
-  for (const junk of [null, undefined, "nonsense", 42, [], {}, { pollMs: "fast", paused: "yes", sort: "pid", showProcesses: 1 }]) {
+  // 与 0.7.0 新语义对齐而改（理由）：prefs 内存对象新增 minimal 字段（默认 false）。
+  // 存储侧 minimal 不进老键 dsh-gpu-top:prefs（老键仍只有老四字段，见「精简存储」反查），
+  // 但 mergePrefs 归一化内存对象时必须带上它并挡住脏值，所以期望对象多出 minimal:false。
+  const def = { pollMs: 1000, paused: false, sort: "index", showProcesses: true, minimal: false };
+  for (const junk of [null, undefined, "nonsense", 42, [], {}, { pollMs: "fast", paused: "yes", sort: "pid", showProcesses: 1, minimal: "yes" }]) {
     assertEqual(JSON.stringify(internals.mergePrefs(junk)), JSON.stringify(def), "mergePrefs(" + JSON.stringify(junk) + ")");
   }
-  const mixed = internals.mergePrefs({ pollMs: 5000, sort: "mem", paused: true, showProcesses: false, extra: "x" });
-  assertEqual(JSON.stringify(mixed), JSON.stringify({ pollMs: 5000, paused: true, sort: "mem", showProcesses: false }), "合法值未合并");
+  const mixed = internals.mergePrefs({ pollMs: 5000, sort: "mem", paused: true, showProcesses: false, minimal: true, extra: "x" });
+  assertEqual(JSON.stringify(mixed), JSON.stringify({ pollMs: 5000, paused: true, sort: "mem", showProcesses: false, minimal: true }), "合法值未合并");
   assertEqual(internals.mergePrefs({ pollMs: 1 }).pollMs, 1000, "过小 pollMs 未回落");
+  for (const junkMinimal of ["yes", 1, {}, null, "false"]) {
+    assertEqual(internals.mergePrefs({ minimal: junkMinimal }).minimal, false, "minimal 脏值 " + JSON.stringify(junkMinimal) + " 未回落 false");
+  }
   return true;
 });
 item("routeUrl 走 document.baseURI（反代前缀不 404）", () => {

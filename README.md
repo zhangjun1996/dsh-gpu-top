@@ -14,7 +14,13 @@ explains why instead of erroring.
 ## What the panel shows
 
 - Header: status dot, pause/resume, refresh interval (0.5s/1s/2s/5s/10s), sort order
-  (index / VRAM / utilization), process-table toggle, driver + CUDA version, last sample time.
+  (index / VRAM / utilization), process-table toggle, **Minimal toggle**, driver + CUDA version, last sample time.
+- **Minimal toggle** (off by default): when on, only the CPU and memory meters plus each GPU's
+  utilization remain — the VRAM, temperature and power rows, the per-card sparklines, the driver /
+  CUDA / last-sample text and the process table all disappear (the stored process-table setting is
+  untouched, so switching back restores it). The `up … · online N users: …` line still shows.
+  This switch is stored **per surface**: one for the right-side tab, one for the bottom bar, so they
+  remember independently; every other switch stays shared globally.
 - System strip (above the cards, full width): one aggregate CPU bar (**not split per core**, with
   core count and 1/5/15-minute load in the small print), one memory bar (used/total, with available
   RAM), plus a line like `up 3d 4h · online 3 users: zhangjun, huangmingde, wangdongzhihan`. The
@@ -29,6 +35,9 @@ explains why instead of erroring.
   nvitop-style sparkline (last 60 samples). Fields the driver reports as `[N/A]` render as `—`.
 - Process table: PID, user, VRAM, process name (hover for the full command line), runtime,
   sorted by VRAM, capped at 30 rows per GPU by default.
+  The **user column is shown even in narrow panels** (such as the bottom bar): columns use fixed
+  widths, process and user names are truncated with an ellipsis and the full text is on hover, and a
+  missing user renders as `—`.
 - **Kill** button: clicking turns the row into an inline confirmation first
   (SIGTERM or SIGKILL). Only processes the current user may signal can be killed;
   anything else reports the reason (for example an EUID mismatch on a root-owned process).
@@ -194,7 +203,7 @@ win32 and darwin paths, a static rule that `/proc` literals must be absent, and 
 so only `user` goes null; 45 of them cover the login list — generated utmp fixtures for the field
 offsets, non-login record filtering, a ragged tail, `tv_sec = 0`, both time layouts, the 32-session cut,
 "empty file" vs "cannot read", the 5s cache reading the file once, plus a line-by-line cross-check
-against `who`); client half **52 checks** (4 marked SKIP because this machine has no
+against `who`); client half **57 checks** (8 marked SKIP because this machine has no
 react/react-dom — never faked). Both suites carry anti-fake-green rules: every `*Assertions` function
 must actually be called, and a commented-out call does not count.
 
