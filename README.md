@@ -19,25 +19,31 @@ explains why instead of erroring.
   utilization remain — the VRAM, temperature and power rows, the per-card sparklines, the driver /
   CUDA / last-sample text and the process table all disappear (the stored process-table setting is
   untouched, so switching back restores it). The `up … · online N users: …` line still shows.
+  (It lives in the CPU card's small print now.)
   This switch is stored **per surface**: one for the right-side tab, one for the bottom bar, so they
   remember independently; every other switch stays shared globally.
-- System strip (above the cards, full width): one aggregate CPU bar (**not split per core**, with
-  core count and 1/5/15-minute load in the small print), one memory bar (used/total, with available
-  RAM), plus a line like `up 3d 4h · online 3 users: zhangjun, huangmingde, wangdongzhihan`. The
-  second half is **who is logged in to this host** (not "who is using dsh"): at most 4 names inline,
+- **CPU and memory are cards too, laid out in the same grid as the GPU cards** (min 170px per
+  column — they sit side by side when there is room and wrap when there is not, so even a narrow
+  bottom bar shows two columns instead of one strip over a stack). The CPU card holds one aggregate
+  CPU bar (**not split per core**), with small print like `16 cores · load 1.20 / 1.00 / 0.80 ·
+  up 3d 4h · online 3 users: zhangjun, huangmingde, wangdongzhihan`; the memory card holds
+  used/total with available RAM in the small print. The "online" part is **who is logged in to this
+  host** (not "who is using dsh"): at most 4 names inline,
   longer lists collapse to "… 6 total"; hovering a name shows one line per session —
   `pts/9 · from 10.85.35.13 · Dec 22 21:56 · idle ~26 min`. When login records cannot be read
   (non-Linux, no permission) that slot falls back to `run as zhangjun` and is never left empty.
-  Hovering the whole line shows `platform arch hostname`. Both
-  meters carry sparklines. On Windows there is no load-average semantics, so that part is simply
+  Hovering a system card shows `platform arch hostname`. Both
+  system meters carry sparklines. On Windows there is no load-average semantics, so that part is simply
   omitted.
 - One card per GPU: utilization, VRAM used/total, temperature and power rows, each with an
   nvitop-style sparkline (last 60 samples). Fields the driver reports as `[N/A]` render as `—`.
 - Process table: PID, user, VRAM, process name (hover for the full command line), runtime,
   sorted by VRAM, capped at 30 rows per GPU by default.
-  The **user column is shown even in narrow panels** (such as the bottom bar): columns use fixed
-  widths, process and user names are truncated with an ellipsis and the full text is on hover, and a
-  missing user renders as `—`.
+  The **user column is shown even in narrow panels** (such as the bottom bar). **Columns size to
+  their content** (no fixed widths since 0.8.0): short columns (PID, VRAM, runtime) shrink, while
+  process and user names get caps (~22ch / ~14ch, tighter in narrow cards), truncated with an
+  ellipsis and the full text on hover; a missing user renders as `—`. When a card itself is narrower
+  than ~256px it degrades internally: sparklines drop out, fonts shrink, caps tighten.
 - **Kill** button: clicking turns the row into an inline confirmation first
   (SIGTERM or SIGKILL). Only processes the current user may signal can be killed;
   anything else reports the reason (for example an EUID mismatch on a root-owned process).
@@ -198,12 +204,13 @@ node selfcheck.mjs          # host half: real nvidia-smi, cache, bounded exit, k
 node selfcheck-client.mjs   # client half: registration args, static render, pure helpers, URL prefix
 ```
 
-Current size: host half **121 checks** (including an injected fake `sysInfo` + fake platform to walk the
+Current size: host half **up to 121 checks** (one check cross-checks a live login session by name and
+skips — showing 120 — when the machine has none to match; including an injected fake `sysInfo` + fake platform to walk the
 win32 and darwin paths, a static rule that `/proc` literals must be absent, and `userInfo()` throwing
 so only `user` goes null; 45 of them cover the login list — generated utmp fixtures for the field
 offsets, non-login record filtering, a ragged tail, `tv_sec = 0`, both time layouts, the 32-session cut,
 "empty file" vs "cannot read", the 5s cache reading the file once, plus a line-by-line cross-check
-against `who`); client half **57 checks** (8 marked SKIP because this machine has no
+against `who`); client half **58 checks** (9 marked SKIP because this machine has no
 react/react-dom — never faked). Both suites carry anti-fake-green rules: every `*Assertions` function
 must actually be called, and a commented-out call does not count.
 

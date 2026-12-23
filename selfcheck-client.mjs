@@ -714,6 +714,8 @@ function renderAssertions(render, label) {
   includes(markup, ">torchrun<", label + "：cmdline 为 null 时仍显示 name");
   includes(markup, "experiments/train.py", label + "：title 里没有完整 cmdline");
   includes(markup, LONG_NAME.slice(0, 31) + "…", label + "：超长进程名未截断");
+  // 反查（结构）：基础夹具没有 system 键 → 栅格里不许出现系统卡（系统卡组合类名必须 0 处）
+  assertEqual(countOf(markup, 'class="dsh-gpu-top-card dsh-gpu-top-sys"'), 0, label + "：没有 system 键却渲染了系统卡");
 
   const failure = render(internals.GpuPanel, { ...panelProps, snapshot: failedSnapshot });
   includes(failure, failedSnapshot.reason, label + "：ok:false 未显示 reason");
@@ -837,16 +839,19 @@ const systemWin = {
 };
 const sysWinSnapshot = { ...snapshot, system: systemWin };
 const SYS_NS = "dsh-gpu-top";
+// 0.8.0 平铺布局：系统卡与显卡卡同进 -cards 栅格，系统卡类名是 "dsh-gpu-top-card dsh-gpu-top-sys"；
+// 旧裸横条（class 恰为 "dsh-gpu-top-sys"）不许再出现——精确类名保持 0 处。
+const SYS_CARD_CLS = 'class="' + SYS_NS + '-card ' + SYS_NS + '-sys"';
 
-/** 取系统区那行小字（-sysmeta）里的文本；没有这一行返回 null。 */
+/** 取 CPU 卡小字行（-sysmeta）里的文本；没有这一行返回 null。 */
 function sysMetaOf(markup) {
   const m = String(markup).match(new RegExp('class="' + SYS_NS + '-sysmeta">([^<]*)<'));
   return m ? m[1] : null;
 }
 
-/** 取系统区容器的 title（platform / arch 应该只出现在这里）。 */
+/** 取系统卡的 title（platform / arch 应该只出现在这里；两张系统卡都挂）。 */
 function sysTitleOf(markup) {
-  const m = String(markup).match(new RegExp('class="' + SYS_NS + '-sys" title="([^"]*)"'));
+  const m = String(markup).match(new RegExp('class="' + SYS_NS + '-card ' + SYS_NS + '-sys" title="([^"]*)"'));
   return m ? m[1] : null;
 }
 
@@ -864,9 +869,11 @@ function sysMetaAssertions(render, label) {
   assert(zhMeta != null, label + "：带 uptimeS/user 的快照没有渲染 -sysmeta 行");
   includes(zhMeta, zh("up", { t: "3 天 4 小时" }), label + "：缺「已开机 3 天 4 小时」");
   includes(zhMeta, zh("user", { name: "zhangjun" }), label + "：缺「运行账号 zhangjun」回退段");
-  // 用户名当文本渲染：整行内容就是「已开机 … · 运行账号 …」，没被拼进 class / 属性
-  assertEqual(zhMeta, zh("up", { t: "3 天 4 小时" }) + " · " + zh("user", { name: "zhangjun" }), label + "：小字内容或顺序不对");
-  assertEqual(countOf(zhMarkup, 'class="' + SYS_NS + '-sysmeta"'), 1, label + "：-sysmeta 行数量不对");
+  // 用户名只当文本渲染：整行小字内容是「核数 · 负载 · 已开机 … · 运行账号 …」，没被拼进 class / 属性
+  //（0.8.0 改动＋理由：核数与负载从数值格内挪进小字行，期望串多出前两段——仍是逐字整行比对，没有弱化）
+  assertEqual(zhMeta, zh("cores", { n: 16 }) + " · " + zh("load") + " 1.20 / 0.90 / 0.80 · " + zh("up", { t: "3 天 4 小时" }) + " · " + zh("user", { name: "zhangjun" }), label + "：CPU 卡小字内容或顺序不对");
+  //（0.8.0 改动＋理由：内存卡也有自己的「可用 …」小字）-sysmeta 两张系统卡各一行，共 2（旧断言数 1）
+  assertEqual(countOf(zhMarkup, 'class="' + SYS_NS + '-sysmeta"'), 2, label + "：-sysmeta 行数量不对（两张系统卡各一行）");
   // 用户名只当文本渲染：不许进 className / style / data-*。
   // title 是白名单：进程表「用户」列的悬停提示（lib/client.js 老行为），值与单元格里同一个，React 会转义，不是注入。
   assertEqual(countOf(String(sysSlice(zhMarkup)), "zhangjun"), 1, label + "：系统区里用户名出现次数不对（进程表用户列也有同名用户，所以只数系统区那一段）");
@@ -900,12 +907,17 @@ function sysMetaAssertions(render, label) {
     assert(!m.includes("用户") && !m.includes("zhangjun"), label + "：user=" + JSON.stringify(badUser) + " 仍显示用户段");
     includes(m, zh("up", { t: "3 天 4 小时" }), label + "：user 缺失时把已开机段也带走了");
   }
-  // 两个都没有 → 整行不画（不留空的 · 尾巴）
+  //（0.8.0 改动＋理由：核数 / 负载也进小字 → 没有 uptimeS/user 的老快照小字不再整行消失，
+  // 但也不许冒出已开机 / 用户段——旧断言「两个都没有 → 整行不画」改成按段内容核查，没有删断言）
   const noMeta = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: sysLegacySnapshot, lang: "zh-CN" }));
-  assert(noMeta == null, label + "：没有 uptimeS/user 却画了 -sysmeta 行");
-  // 只有 user、没有 uptimeS → 只有用户段
+  assert(noMeta != null, label + "：老 system（核数 / 负载可读）的小字整行不见了");
+  includes(noMeta, zh("cores", { n: 16 }), label + "：老 system 小字缺核数段");
+  includes(noMeta, zh("load"), label + "：老 system 小字缺负载段");
+  assert(!noMeta.includes(zh("up").split(" ")[0]) && !noMeta.includes(zh("user").split(" ")[0]), label + "：老 system 没有 uptimeS/user 却冒出已开机 / 用户段");
+  // 只有 user、没有 uptimeS → 小字里有核数 / 负载＋用户段，没有已开机段
   const onlyUser = sysMetaOf(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysMetaSnapshot, system: { ...systemMeta, uptimeS: null } }, lang: "zh-CN" }));
-  assertEqual(onlyUser, zh("user", { name: "zhangjun" }), label + "：只有 user 时小字内容不对");
+  assertEqual(onlyUser, zh("cores", { n: 16 }) + " · " + zh("load") + " 1.20 / 0.90 / 0.80 · " + zh("user", { name: "zhangjun" }), label + "：只有 user 时小字内容不对");
+  assert(!onlyUser.includes(zh("up").split(" ")[0]), label + "：uptimeS:null 仍冒出已开机段");
 
   // Windows 形状：load* 为 null → 不出现「负载」，也不许把 null 当 0（契约里已无 swap 字段）
   const winMarkup = render(internals.GpuPanel, { ...panelProps, snapshot: sysWinSnapshot, lang: "zh-CN" });
@@ -954,15 +966,43 @@ function sysMetaAssertions(render, label) {
   assert(!legacyPart.includes(zh("up").split(" ")[0]), label + "：老 system 出现了已开机段");
   assert(!legacyPart.includes(zh("user").split(" ")[0]), label + "：老 system 出现了用户段");
   assertEqual(sysTitleOf(render(internals.GpuPanel, { ...panelProps, snapshot: sysLegacySnapshot, lang: "zh-CN" })), zh("sysTitle"), label + "：没有 platform/arch/hostname 时 title 不该带括号");
+
+  // 0.8.0（要求 4）：「已开机 · 在线 N 人」搬进 CPU 卡小字，且悬停明细必须仍能弹出——
+  // -users span 必须还在 -sysmeta 层里（卡身与小字都不设 overflow 裁切，CSS 侧另有静态反查），
+  // title 里必须带着来源 IP（10.85.35.13）与闲置（大约闲置）段。
+  const usersMini = [{ user: "huangmingde", tty: "pts/3", from: "10.85.35.13", loginAtMs: null, idleS: 90000 }];
+  const mUsers = render(internals.GpuPanel, { ...panelProps, snapshot: { ...snapshot, system: { ...systemMeta, users: usersMini, usersAtMs: null, usersTruncated: false } }, lang: "zh-CN" });
+  const cardsU = cardsOf(mUsers);
+  assert(cardsU.length === 6 && cardsU[0].sys && cardsU[1].sys, label + "：带在线名单时栅格前两张不是系统卡（名单没地方放）");
+  includes(cardsU[0].text, zh("online", { n: 1, names: "huangmingde" }), label + "：CPU 卡小字缺「在线 1 人：huangmingde」");
+  includes(cardsU[0].text, zh("up", { t: "3 天 4 小时" }), label + "：CPU 卡小字缺「已开机 3 天 4 小时」段");
+  // 用 new RegExp(字符串) 写：正则里的引号是奇数对，字面量写法会被本文件的注释/字符串剥离器误吞（自检自检项会假报「没调用」）
+  assert(new RegExp("class=\"dsh-gpu-top-sysmeta\">[^<]*<span class=\"dsh-gpu-top-users\" title=\"[^\"]*来自 10\\.85\\.35\\.13[^\"]*闲置 约").test(cardsU[0].text),
+    label + "：在线名单的悬停明细不在 CPU 卡小字层里，或缺来源 IP / 闲置段");
   return true;
 }
 
-/** 取标记里系统区那一段（-sys 到 -cards 之间），用于「这一段里有没有 X」的断言。 */
+/** 取标记里系统卡那一段（第一张系统卡到下一张显卡卡为止），用于「这一段里有没有 X」的断言。
+ *  0.8.0 改动＋理由：旧锚点是栅格外的 -sys 横条，横条已删；语义不变（还是取系统那一段），锚改成系统卡类名。 */
 function sysSlice(markup) {
-  const start = String(markup).indexOf('class="' + SYS_NS + '-sys"');
+  const start = String(markup).indexOf(SYS_CARD_CLS);
   if (start < 0) return null;
-  const end = String(markup).indexOf('class="' + SYS_NS + '-cards"', start);
+  const end = String(markup).indexOf('class="' + SYS_NS + '-card"', start);
   return end > start ? String(markup).slice(start, end) : String(markup).slice(start);
+}
+
+/** 栅格直接子卡的清单（结构断言用，按出现顺序）：{ sys, at, text }。
+ *  只匹配精确的卡类名：-cardname / -cardhead / -cards 这类嵌套类名不会被误计。 */
+function cardsOf(markup) {
+  const m = String(markup);
+  const re = new RegExp('class="' + SYS_NS + '-card( ' + SYS_NS + '-sys)?"', "g");
+  const cards = [];
+  let match;
+  while ((match = re.exec(m))) cards.push({ sys: match[1] != null, at: match.index });
+  for (let i = 0; i < cards.length; i++) {
+    cards[i].text = m.slice(cards[i].at, i + 1 < cards.length ? cards[i + 1].at : m.length);
+  }
+  return cards;
 }
 
 /**
@@ -972,7 +1012,7 @@ function systemAssertions(render, label) {
   const t = makeT("zh");
   const withSys = render(internals.GpuPanel, { ...panelProps, snapshot: sysSnapshot });
   const part = sysSlice(withSys);
-  assert(part != null, label + "：带 system 的快照没有渲染系统区（缺 -sys 容器）");
+  assert(part != null, label + "：带 system 的快照没有渲染系统卡（缺 -card -sys 卡）");
   includes(part, ">CPU<", label + "：缺 CPU 行标签");
   includes(part, ">" + t("sysMem") + "<", label + "：缺内存行标签");
   includes(part, ">12.3%<", label + "：CPU 值不是一位小数百分比");
@@ -980,20 +1020,26 @@ function systemAssertions(render, label) {
   includes(part, "16 核 · 负载 1.20 / 0.90 / 0.80", label + "：CPU 小字（核数 + 负载）不对");
   includes(part, "可用 41.2 GB", label + "：内存小字（可用）不对");
   assert(!part.includes("交换") && !/swap/i.test(part), label + "：契约里已删的交换字段又出现了");
-  // 系统区两行：2 条曲线 + 2 条进度条轨道（meterfill 一条轨道上有两个同名前缀，数轨道本身）
-  assertEqual(countOf(part, SYS_NS + "-spark"), 2, label + "：系统区曲线个数");
-  assertEqual(countOf(part, 'class="' + SYS_NS + '-meter"'), 2, label + "：系统区进度条个数");
-  // 顺序：系统区在卡片区之前
-  assert(
-    String(withSys).indexOf('class="' + SYS_NS + '-sys"') < String(withSys).indexOf('class="' + SYS_NS + '-cards"'),
-    label + "：系统区不在卡片区之前"
-  );
-  // 卡片区仍然在（系统区不是替代品）
-  assertEqual(countOf(withSys, 'class="' + SYS_NS + '-card"'), 4, label + "：加了系统区后卡块数变了");
+  // 系统卡两行：2 条曲线 + 2 条进度条轨道（meterfill 一条轨道上有两个同名前缀，数轨道本身）
+  assertEqual(countOf(part, SYS_NS + "-spark"), 2, label + "：系统卡曲线个数");
+  assertEqual(countOf(part, 'class="' + SYS_NS + '-meter"'), 2, label + "：系统卡进度条个数");
+  // 0.8.0 结构断言（要求 3，替换旧「系统区在卡片区之前」的横条语义，理由：系统区不再是栅格外的兄弟横条，
+  // CPU / 内存两张卡是 -cards 栅格的头两张子级）：栅格直接子卡必须 CPU 卡 → 内存卡 → 4 张显卡卡。
+  const cardsSeq = cardsOf(withSys);
+  assertEqual(cardsSeq.map((c) => (c.sys ? "sys" : "gpu")).join(","), "sys,sys,gpu,gpu,gpu,gpu", label + "：栅格子卡序列不对（应为 CPU 卡、内存卡、GPU0…）");
+  const gridAt = String(withSys).indexOf('class="' + SYS_NS + '-cards"');
+  assert(gridAt >= 0 && cardsSeq[0].at > gridAt && cardsSeq[1].at > gridAt, label + "：系统卡不在 -cards 栅格内（又被搬回栅格外当横条？）");
+  includes(cardsSeq[0].text, ">CPU<", label + "：栅格第一张卡不是 CPU 卡");
+  includes(cardsSeq[1].text, ">" + t("sysMem") + "<", label + "：栅格第二张卡不是内存卡");
+  // 反查：不许再有裸 -sys 横条容器（class 恰为 "dsh-gpu-top-sys" 必须 0 处）
+  assertEqual(countOf(withSys, 'class="' + SYS_NS + '-sys"'), 0, label + "：还在渲染栅格外的裸 -sys 横条");
+  // 显卡卡片区仍然在（系统卡不是替代品）
+  assertEqual(countOf(withSys, 'class="' + SYS_NS + '-card"'), 4, label + "：加了系统卡后显卡卡块数变了");
 
-  // 反面对照：完全没有 system 键的老快照必须照常渲染、且不出现系统区
+  // 反面对照：完全没有 system 键的老快照必须照常渲染、且不出现系统卡
   const legacy = render(internals.GpuPanel, { ...panelProps, snapshot });
-  assert(sysSlice(legacy) == null, label + "：没有 system 键却渲染了系统区");
+  assert(sysSlice(legacy) == null, label + "：没有 system 键却渲染了系统卡");
+  assertEqual(cardsOf(legacy).map((c) => (c.sys ? "sys" : "gpu")).join(","), "gpu,gpu,gpu,gpu", label + "：没有 system 键却出现了系统卡");
   assertEqual(countOf(legacy, 'class="' + SYS_NS + '-card"'), 4, label + "：老快照卡块数不对（向后兼容破了）");
 
   // GPU 读取失败时也成对验：带 system → 错误文案 + 系统区都在；不带 → 只有错误文案
@@ -1010,9 +1056,11 @@ function systemAssertions(render, label) {
   const oneLoad = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: { ...sysSnapshot, system: { ...systemOk, load5: null } } }));
   includes(oneLoad, "负载 1.20 / 0.80", label + "：缺 load5 时应只省那一段");
 
-  // 全 null：不抛错、值是 —、条是 na 态（宽 0、类名 na、不.hot/.warm 上色）
-  const nullPart = sysSlice(render(internals.GpuPanel, { ...panelProps, snapshot: sysNullSnapshot }));
-  assert(nullPart != null, label + "：system 全 null 时系统区消失了");
+  // 全 null：不抛错、值是 —、条是 na 态（宽 0、类名 na、不.hot/.warm 上色）；坏快照下两张系统卡照旧都在（要求 6）
+  const nullMarkup = render(internals.GpuPanel, { ...panelProps, snapshot: sysNullSnapshot });
+  assertEqual(countOf(nullMarkup, SYS_CARD_CLS), 2, label + "：system 各字段全 null 的坏快照下两张系统卡没渲染齐");
+  const nullPart = sysSlice(nullMarkup);
+  assert(nullPart != null, label + "：system 全 null 时系统卡消失了");
   includes(nullPart, ">—<", label + "：CPU 全 null 未显示 —");
   includes(nullPart, "— / — GB", label + "：内存全 null 未显示 —");
   assertEqual(countOf(nullPart, SYS_NS + "-meterfill-na"), 2, label + "：全 null 时条类名不是 na");
@@ -1388,9 +1436,9 @@ item("系统字段名扫描：client.js 只用契约里的名字，" + SYSTEM_FI
   }
   return true;
 });
-/** 从注入的 CSS 里取出 @container dshgp … { … } 整块（按花括号配对，不靠行）。 */
-function containerBlock(css) {
-  const at = String(css).indexOf("@container dshgp");
+/** 从注入的 CSS 里取出某个 @… { … } 整块（按花括号配对，不靠行）；marker 是块起始的字面标记。 */
+function atBlock(css, marker) {
+  const at = String(css).indexOf(marker);
   if (at < 0) return null;
   const open = String(css).indexOf("{", at);
   if (open < 0) return null;
@@ -1404,54 +1452,78 @@ function containerBlock(css) {
   }
   return null;
 }
+/** @container dshgp …（面板级命名容器）整块。 */
+function containerBlock(css) {
+  return atBlock(css, "@container dshgp");
+}
+/** @container (max-width: 256px)（卡片自身容器，0.8.0 卡内降级规则在这里）整块。 */
+function cardQueryBlock(css) {
+  return atBlock(css, "@container (max-width: 256px)");
+}
 
-item("窄屏样式：注入的 CSS 里系统区有收拢规则", () => {
+// （0.8.0 改动＋理由：旧断言要求「面板窄 → 藏曲线、.cards 收单列」；现在降级按「卡片自身宽度」的容器查询做，
+// 面板级规则里反而禁止把 .cards 钉成单列——449px 面板要两列并排。断言全部保留，只是换到卡片容器查询块上反查。）
+item("平铺栅格与窄卡降级静态反查：170px 下限、面板窄不钉单列、降级按卡自身容器查询", () => {
   assert(injectedCss.length > 0, "没拿到注入的 CSS 文本");
-  includes(injectedCss, "." + SYS_NS + "-sys{", "缺系统区样式");
-  includes(injectedCss, "." + SYS_NS + "-sysval{", "缺 -sysval 样式（小字要能换行）");
+  includes(injectedCss, "." + SYS_NS + "-sys{", "缺系统卡样式");
+  includes(injectedCss, "." + SYS_NS + "-sysval{", "缺 -sysval 样式（数值换行兜底）");
   includes(injectedCss, "." + SYS_NS + "-meterfill-na{", "缺 na 态样式");
-  includes(injectedCss, "." + SYS_NS + "-sysmeta{", "缺 -sysmeta 样式（已开机 / 用户那一行）");
+  includes(injectedCss, "." + SYS_NS + "-sysmeta{", "缺 -sysmeta 样式（已开机 / 在线名单那一行）");
+  // 要求 1：栅格下限 170px（用户明确选的）；且任何地方都不许再把 .cards 钉成单列
+  assert(new RegExp("\\." + SYS_NS + "-cards\\{display:grid;grid-template-columns:repeat\\(auto-fill,minmax\\(170px,1fr\\)\\)").test(injectedCss), "栅格不是 repeat(auto-fill,minmax(170px,1fr))");
   const cq = containerBlock(injectedCss);
   assert(cq != null, "没有 @container dshgp 规则");
-  // 窄屏：曲线让位、系统区小字收拢、行布局重排
-  includes(cq, "." + SYS_NS + "-spark{display:none}", "窄屏没把迷你曲线让位出去");
-  includes(cq, "." + SYS_NS + "-sysval{", "窄屏规则里没收拢 -sysval（小字会把标签挤没）");
-  includes(cq, "." + SYS_NS + "-sys{", "窄屏规则里没有系统区块");
-  includes(cq, "." + SYS_NS + "-sysmeta{", "窄屏规则里没收拢 -sysmeta（已开机/用户那行要能换行）");
-  includes(cq, "." + SYS_NS + "-row{", "窄屏规则里没有行布局");
-  const cols = cq.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:\\s*(\\d+)px"));
-  assert(cols && Number(cols[1]) >= 24, "窄屏标签列宽度可疑（标签会被挤掉）：" + (cols ? cols[1] + "px" : "没匹配到列定义"));
+  assert(!new RegExp("\\." + SYS_NS + "-cards\\{grid-template-columns:\\s*1fr").test(injectedCss), "还有把 .cards 钉成单列的规则（0.7.0 窄栅格语义已废，449px 面板要两列并排）");
+  assert(!new RegExp("\\." + SYS_NS + "-sys\\{[^}]*margin-bottom").test(injectedCss), "系统卡还带旧横条时代的 margin-bottom");
+  // 卡内降级按「卡自身」容器查询：藏曲线、行布局重排、标签字号收小、小字收拢
+  const cardQ = cardQueryBlock(injectedCss);
+  assert(cardQ != null, "没有卡片自身容器查询（@container (max-width: 256px)）");
+  includes(cardQ, "." + SYS_NS + "-spark{display:none}", "窄卡没把迷你曲线让位出去");
+  const cols = cardQ.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:\\s*(\\d+)px"));
+  assert(cols && Number(cols[1]) >= 24, "窄卡标签列宽度可疑（标签会被挤掉）：" + (cols ? cols[1] + "px" : "没匹配到列定义"));
+  includes(cardQ, "." + SYS_NS + "-label{font-size:", "窄卡没收小标签字号");
+  includes(cardQ, "." + SYS_NS + "-sysval{", "窄卡规则里没收拢 -sysval");
+  includes(cardQ, "." + SYS_NS + "-sysmeta{", "窄卡规则里没收拢 -sysmeta（已开机 / 在线名单那行要能换行）");
+  // 悬停明细不被裁：系统卡与小字这两层不许设 overflow / contain（-users span 的 title 挂在里面）
+  assert(!new RegExp("\\." + SYS_NS + "-sys\\{[^}]*(overflow|contain)\\s*:").test(injectedCss), "系统卡样式设了 overflow/contain，在线名单悬停明细会被裁");
+  assert(!new RegExp("\\." + SYS_NS + "-sysmeta\\{[^}]*overflow\\s*:").test(injectedCss), "-sysmeta 设了 overflow，在线名单悬停明细会被裁");
   return true;
 });
 
 // ------------------------------------------ 5a2. 「用户」列不藏 + 精简显示（正反成对）
 
 /**
- * 静态反查（要求 1）：
- * - 「用户」列不许被窄容器 / 窄窗口任何规则藏掉：源码与注入 CSS 里 -col-user 后跟 display:none 必须 0 处；
- * - 窄规则里进程名与用户格必须带 max-width + 省略号，进程表走 table-layout:fixed（防「没藏列但横向溢出」）；
- * - 容器块之外（宽面板）不许出现任何 -col-user / -user 规则：宽面板行为必须与老版本一致。
+ * 静态反查（0.8.0 随要求 2 翻转，理由：进程表列宽改成按内容自适应，0.7.0 那套钉死表格布局＋定宽列整套必须清零）：
+ * - 「用户」列不许被任何规则藏掉：源码与注入 CSS 里 -col-user 后跟 display:none 必须 0 处（这条保持不动）；
+ * - 钉死表格布局、定宽表头列、「用户」列定宽：源码与注入 CSS 里都必须 0 处；
+ * - 长内容不许把表撑破：用户格 14ch、进程名 22ch＋省略号（0.8.0 起上限常驻，宽面板也要——
+ *   旧断言「容器块之外不许出现 -user 规则」与新语义冲突，改并要求常驻）；窄卡（卡自身容器查询）再收紧到 10ch / 16ch；
+ * - 数值列 nowrap、整表 width:100%（防「没藏列但横向溢出」）。
  */
 function narrowUserColStaticAssertions(css, src) {
   const hideRe = /-col-user\s*\{[^}]*display\s*:\s*none/g;
   assertEqual((src.match(hideRe) || []).length, 0, "源码里「用户」列又被 display:none 藏掉了");
   assertEqual((css.match(hideRe) || []).length, 0, "注入 CSS 里「用户」列又被 display:none 藏掉了");
   assert(!/@media[^{]*\{[^}]*-col-user/.test(css), "@media 窄窗口规则里还残留 -col-user（老版本第二处藏列没删干净）");
-  const cq = containerBlock(css);
-  assert(cq != null, "没有 @container dshgp 规则");
-  assert(/\.dsh-gpu-top-col-user\{width:\d+px\}/.test(cq), "窄规则没给「用户」列定宽上限（列宽总和无约束）");
-  assert(/\.dsh-gpu-top-user\{max-width:\d+px;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/.test(cq), "窄规则里用户格没有 max-width＋省略号（长用户名会溢出）");
-  assert(/\.dsh-gpu-top-name\{max-width:\d+px;[^}]*text-overflow:ellipsis/.test(cq), "窄规则里进程名没有 max-width＋省略号（长进程名会溢出）");
-  assert(/\.dsh-gpu-top-table\{table-layout:fixed\}/.test(cq), "窄规则没把进程表改成 table-layout:fixed（窄容器列宽会溢出）");
-  const outside = css.replace(cq, "");
-  assert(!/-col-user\s*\{/.test(outside), "容器块之外出现 -col-user 规则（宽面板行为被改了）");
-  assert(!/\.dsh-gpu-top-user\{/.test(outside), "容器块之外开始截用户格（宽面板行为被改了）");
-  // 窄规则里进程名仍在（只是缩短），不许把进程名列也藏掉
-  assert(!new RegExp("\\.dsh-gpu-top-name\\{[^}]*display\\s*:\\s*none").test(cq), "窄规则把进程名也 display:none 了");
+  for (const pair of [["源码", src], ["注入 CSS", css]]) {
+    assert(!/table-layout\s*:\s*fixed/.test(pair[1]), pair[0] + "里还留着钉死的表格布局（列宽应按内容自适应）");
+    assert(!/th:nth-child\(\d+\)\s*\{\s*width:/.test(pair[1]), pair[0] + "里还留着定宽的表头列");
+    assert(!/-col-user\{width:/.test(pair[1]), pair[0] + "里还留着「用户」列定宽");
+  }
+  assert(/\.dsh-gpu-top-user\{max-width:14ch;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/.test(css), "用户格没有 14ch 上限＋省略号（长用户名会把表撑破）");
+  assert(/\.dsh-gpu-top-name\{max-width:22ch;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/.test(css), "进程名没有 22ch 上限＋省略号（长进程名会把表撑破）");
+  const cardQ = cardQueryBlock(css);
+  assert(cardQ != null, "没有卡片自身容器查询（@container (max-width: 256px)）");
+  assert(/\.dsh-gpu-top-user\{max-width:10ch\}/.test(cardQ), "窄卡里用户上限没收紧到 10ch");
+  assert(/\.dsh-gpu-top-name\{max-width:16ch\}/.test(cardQ), "窄卡里进程名上限没收紧到 16ch");
+  assert(/\.dsh-gpu-top-num\{[^}]*white-space:nowrap/.test(css), "数值列没 nowrap（数字会折行）");
+  assert(/\.dsh-gpu-top-table\{width:100%/.test(css), "进程表没铺满宽度（width:100%）");
+  // 进程名仍在（只是缩短），不许把进程名列藏掉
+  assert(!new RegExp("\\.dsh-gpu-top-name\\{[^}]*display\\s*:\\s*none").test(css), "进程名被 display:none 了");
   return true;
 }
 
-item("用户列静态反查：两处窄规则 display:none 都算 0 处，且窄规则有定宽＋省略号", () => {
+item("用户列静态反查：display:none 仍 0 处；定宽整套清零，ch 上限＋省略号常驻、窄卡再收紧", () => {
   assert(injectedCss.length > 0, "没拿到注入的 CSS 文本");
   return narrowUserColStaticAssertions(injectedCss, readFileSync(clientPath, "utf8"));
 });
@@ -1733,6 +1805,47 @@ item("精简按位置各存各的：页签 true、底栏没设 → 页签精简�
 item("精简按位置各存各的：同上（MINI 自带渲染器）", () => {
   return usingMiniReact
     ? minimalTwoMountsAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
+/**
+ * 平铺布局渲染反查（要求 3 / 6，组件树结构级，不只看文本）：
+ * - CPU 卡、内存卡是 .cards 栅格的头两张直接子级，顺序 CPU → 内存 → GPU0…（不再是栅格外的兄弟横条）；
+ * - CPU 卡小字含核数 / 负载 / 已开机，内存卡小字含可用内存；
+ * - system 各字段全 null 的坏快照下两张系统卡仍渲染（有 —，不抛异常）。
+ */
+function tilingRenderAssertions(render, label) {
+  const t = makeT("zh");
+  const withSys = render(internals.GpuPanel, { ...panelProps, snapshot: sysMetaSnapshot });
+  const cards = cardsOf(withSys);
+  assertEqual(cards.length, 6, label + "：栅格直接子卡个数（期望 2 系统卡 + 4 显卡卡）");
+  assertEqual(cards.map((c) => (c.sys ? "sys" : "gpu")).join(","), "sys,sys,gpu,gpu,gpu,gpu", label + "：栅格子卡顺序（应为 CPU 卡、内存卡、GPU0…）");
+  const gridAt = String(withSys).indexOf('class="' + SYS_NS + '-cards"');
+  assert(gridAt >= 0 && cards[0].at > gridAt && cards[1].at > gridAt, label + "：系统卡不在 -cards 栅格内（又被搬回栅格外当横条？）");
+  includes(cards[0].text, ">CPU<", label + "：第一张栅格卡不是 CPU 卡");
+  includes(cards[0].text, "16 核", label + "：CPU 卡小字缺核数");
+  includes(cards[0].text, "负载 1.20 / 0.90 / 0.80", label + "：CPU 卡小字缺 1/5/15 分钟负载");
+  includes(cards[0].text, t("up").split(" ")[0], label + "：CPU 卡小字缺已开机段");
+  includes(cards[1].text, ">" + t("sysMem") + "<", label + "：第二张栅格卡不是内存卡");
+  includes(cards[1].text, "可用 41.2 GB", label + "：内存卡小字缺可用内存");
+  // 反查：栅格外裸 -sys 横条（class 恰为 "dsh-gpu-top-sys"）必须 0 处
+  assertEqual(countOf(withSys, 'class="' + SYS_NS + '-sys"'), 0, label + "：还在渲染栅格外的裸 -sys 横条");
+  // 坏快照（system 各字段全 null）：两张系统卡照旧渲染，值 —，不抛
+  const nullCards = cardsOf(render(internals.GpuPanel, { ...panelProps, snapshot: sysNullSnapshot }));
+  assertEqual(nullCards.length, 6, label + "：system 全 null 的坏快照下栅格子卡个数");
+  assert(nullCards[0].sys && nullCards[1].sys, label + "：system 全 null 时系统卡没进栅格");
+  includes(nullCards[0].text, ">—<", label + "：坏快照 CPU 卡没有 — 兜底");
+  includes(nullCards[1].text, "— / — GB", label + "：坏快照内存卡没有 — 兜底");
+  return true;
+}
+
+item("平铺布局渲染反查：系统卡进栅格、顺序与坏快照兜底（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return tilingRenderAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("平铺布局渲染反查：同上（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? tilingRenderAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
     : SKIP;
 });
 
