@@ -22,9 +22,10 @@ explains why instead of erroring.
   (It lives in the CPU card's small print now.)
   This switch is stored **per surface**: one for the right-side tab, one for the bottom bar, so they
   remember independently; every other switch stays shared globally.
-- **CPU and memory are cards too, laid out in the same grid as the GPU cards** (min 170px per
-  column — they sit side by side when there is room and wrap when there is not, so even a narrow
-  bottom bar shows two columns instead of one strip over a stack). The CPU card holds one aggregate
+- **CPU and memory are cards too, wrapping in the same row as the GPU cards** (since 0.8.1 the layout
+  is flexbox: each card starts at 200px, **320px when it carries a process table**, and the cards in a
+  row grow to fill the remaining width — **no empty block left on the right**; a 433px-wide bottom bar
+  still shows two columns, a 1669px tab fits six across). The CPU card holds one aggregate
   CPU bar (**not split per core**), with small print like `16 cores · load 1.20 / 1.00 / 0.80 ·
   up 3d 4h · online 3 users: zhangjun, huangmingde, wangdongzhihan`; the memory card holds
   used/total with available RAM in the small print. The "online" part is **who is logged in to this
@@ -40,10 +41,18 @@ explains why instead of erroring.
 - Process table: PID, user, VRAM, process name (hover for the full command line), runtime,
   sorted by VRAM, capped at 30 rows per GPU by default.
   The **user column is shown even in narrow panels** (such as the bottom bar). **Columns size to
-  their content** (no fixed widths since 0.8.0): short columns (PID, VRAM, runtime) shrink, while
+  their content** (no fixed widths): short columns (PID, VRAM) shrink, while
   process and user names get caps (~22ch / ~14ch, tighter in narrow cards), truncated with an
-  ellipsis and the full text on hover; a missing user renders as `—`. When a card itself is narrower
-  than ~256px it degrades internally: sparklines drop out, fonts shrink, caps tighten.
+  ellipsis and the full text on hover; a missing user renders as `—`. When a card is too narrow for
+  the whole table (<360px) the **runtime column drops out first** and its value moves into the row's
+  hover text; if it still does not fit, **the process block scrolls sideways on its own** instead of
+  bursting the card or clipping content, while the **Kill column stays pinned to the right edge** — you
+  can click it without scrolling first.
+- **The rows inside a card size to their content too** (0.8.1): labels and values are never pinned to
+  fixed widths, and **the meter bar takes all the remaining width** (measured: 124–136px wide in a
+  433px panel, 188–200px in a 1669px tab; it used to be 24–53px). In cards narrower than 280px the
+  **bar replaces the sparkline**, wider cards do the opposite — so at any width the row always shows a
+  visible gauge, never just a number.
 - **Kill** button: clicking turns the row into an inline confirmation first
   (SIGTERM or SIGKILL). Only processes the current user may signal can be killed;
   anything else reports the reason (for example an EUID mismatch on a root-owned process).
@@ -210,7 +219,7 @@ win32 and darwin paths, a static rule that `/proc` literals must be absent, and 
 so only `user` goes null; 45 of them cover the login list — generated utmp fixtures for the field
 offsets, non-login record filtering, a ragged tail, `tv_sec = 0`, both time layouts, the 32-session cut,
 "empty file" vs "cannot read", the 5s cache reading the file once, plus a line-by-line cross-check
-against `who`); client half **58 checks** (9 marked SKIP because this machine has no
+against `who`); client half **62 checks** (11 marked SKIP because this machine has no
 react/react-dom — never faked). Both suites carry anti-fake-green rules: every `*Assertions` function
 must actually be called, and a commented-out call does not count.
 

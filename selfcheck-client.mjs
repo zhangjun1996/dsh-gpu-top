@@ -689,7 +689,13 @@ function renderAssertions(render, label) {
   const t = makeT("zh");
   const markup = render(internals.GpuPanel, panelProps);
   assert(typeof markup === "string" && markup.length > 0, label + "：渲染结果为空");
-  assertEqual(countOf(markup, 'class="dsh-gpu-top-card"'), 4, label + "：卡块数量");
+  // 0.8.1 改动＋理由：带进程表的卡挂 -card-hasproc 修饰类，裸 -card" 精确匹配不再等于全部卡数。
+  // 这里用内联字面量（不用 cardsOf：本项在 SYS_NS 常量初始化之前执行，会踩 TDZ）。
+  assertEqual(
+    countOf(markup, 'class="dsh-gpu-top-card"') + countOf(markup, 'class="dsh-gpu-top-card dsh-gpu-top-card-hasproc"'),
+    4,
+    label + "：卡块数量（裸卡＋带进程表修饰卡合计）"
+  );
   assertEqual(countOf(markup, 'class="dsh-gpu-top-cardname"'), 4, label + "：卡名个数");
   includes(markup, "RTX 4090", label + "：卡名");
   for (const pid of [4158389, 111, 222]) includes(markup, ">" + pid + "<", label + "：进程 PID " + pid);
@@ -720,7 +726,11 @@ function renderAssertions(render, label) {
   const failure = render(internals.GpuPanel, { ...panelProps, snapshot: failedSnapshot });
   includes(failure, failedSnapshot.reason, label + "：ok:false 未显示 reason");
   includes(failure, t("failed", { reason: "" }).split("{")[0], label + "：ok:false 缺失败提示");
-  assert(countOf(failure, 'class="dsh-gpu-top-card"') === 0, label + "：失败态仍渲染了卡块");
+  // 0.8.1：失败态反查两种卡类名都不许出现（裸卡与带进程表修饰卡）
+  assert(
+    countOf(failure, 'class="dsh-gpu-top-card"') + countOf(failure, 'class="dsh-gpu-top-card dsh-gpu-top-card-hasproc"') === 0,
+    label + "：失败态仍渲染了卡块"
+  );
 
   const loading = render(internals.GpuPanel, { ...panelProps, snapshot: null });
   includes(loading, t("loading"), label + "：空态文案");
@@ -985,20 +995,28 @@ function sysMetaAssertions(render, label) {
 /** 取标记里系统卡那一段（第一张系统卡到下一张显卡卡为止），用于「这一段里有没有 X」的断言。
  *  0.8.0 改动＋理由：旧锚点是栅格外的 -sys 横条，横条已删；语义不变（还是取系统那一段），锚改成系统卡类名。 */
 function sysSlice(markup) {
-  const start = String(markup).indexOf(SYS_CARD_CLS);
+  const m = String(markup);
+  const start = m.indexOf(SYS_CARD_CLS);
   if (start < 0) return null;
-  const end = String(markup).indexOf('class="' + SYS_NS + '-card"', start);
-  return end > start ? String(markup).slice(start, end) : String(markup).slice(start);
+  const second = m.indexOf(SYS_CARD_CLS, start + SYS_CARD_CLS.length);
+  if (second < 0) return null; // 两张系统卡必须都在
+  // 0.8.1 改动＋理由：GPU 卡类名可能带 -card-hasproc 尾巴，旧锚 -card" 精确匹配会跳过头两张显卡卡、
+  // 把系统区切片拉得过长。锚改成「下一张任意卡的类名开头」（-cardhead/-cards/-cardname 这些嵌套类名不算）。
+  const re = new RegExp('class="' + SYS_NS + '-card[" ]', "g");
+  re.lastIndex = second + SYS_CARD_CLS.length;
+  const nx = re.exec(m);
+  return nx ? m.slice(start, nx.index) : m.slice(start);
 }
 
 /** 栅格直接子卡的清单（结构断言用，按出现顺序）：{ sys, at, text }。
  *  只匹配精确的卡类名：-cardname / -cardhead / -cards 这类嵌套类名不会被误计。 */
 function cardsOf(markup) {
   const m = String(markup);
-  const re = new RegExp('class="' + SYS_NS + '-card( ' + SYS_NS + '-sys)?"', "g");
+  // 0.8.1：带进程表的卡挂 -card-hasproc 修饰类，正则把这个尾巴也认下来（系统卡不带）。
+  const re = new RegExp('class="' + SYS_NS + '-card( ' + SYS_NS + '-sys)?( ' + SYS_NS + '-card-hasproc)?"', "g");
   const cards = [];
   let match;
-  while ((match = re.exec(m))) cards.push({ sys: match[1] != null, at: match.index });
+  while ((match = re.exec(m))) cards.push({ sys: match[1] != null, hasProc: match[2] != null, at: match.index });
   for (let i = 0; i < cards.length; i++) {
     cards[i].text = m.slice(cards[i].at, i + 1 < cards.length ? cards[i + 1].at : m.length);
   }
@@ -1034,20 +1052,27 @@ function systemAssertions(render, label) {
   // 反查：不许再有裸 -sys 横条容器（class 恰为 "dsh-gpu-top-sys" 必须 0 处）
   assertEqual(countOf(withSys, 'class="' + SYS_NS + '-sys"'), 0, label + "：还在渲染栅格外的裸 -sys 横条");
   // 显卡卡片区仍然在（系统卡不是替代品）
-  assertEqual(countOf(withSys, 'class="' + SYS_NS + '-card"'), 4, label + "：加了系统卡后显卡卡块数变了");
+  // 0.8.1：带进程表的显卡卡挂 -card-hasproc，裸 -card" 计数会漏——改成 cardsOf 结构计数（不含系统卡）。
+  assertEqual(cardsOf(withSys).filter((c) => !c.sys).length, 4, label + "：加了系统卡后显卡卡块数变了");
 
   // 反面对照：完全没有 system 键的老快照必须照常渲染、且不出现系统卡
   const legacy = render(internals.GpuPanel, { ...panelProps, snapshot });
   assert(sysSlice(legacy) == null, label + "：没有 system 键却渲染了系统卡");
   assertEqual(cardsOf(legacy).map((c) => (c.sys ? "sys" : "gpu")).join(","), "gpu,gpu,gpu,gpu", label + "：没有 system 键却出现了系统卡");
-  assertEqual(countOf(legacy, 'class="' + SYS_NS + '-card"'), 4, label + "：老快照卡块数不对（向后兼容破了）");
+  // 0.8.1：同上加卡计数口径（带进程表的卡挂 -card-hasproc）——老快照的兼容语义不变。
+  assertEqual(cardsOf(legacy).length, 4, label + "：老快照卡块数不对（向后兼容破了）");
 
   // GPU 读取失败时也成对验：带 system → 错误文案 + 系统区都在；不带 → 只有错误文案
   const failedWithSys = render(internals.GpuPanel, { ...panelProps, snapshot: { ...failedSnapshot, system: systemOk } });
   includes(failedWithSys, failedSnapshot.reason, label + "：ok:false 带 system 时错误文案丢了");
   assert(sysSlice(failedWithSys) != null, label + "：ok:false 带 system 时没画系统区");
   includes(sysSlice(failedWithSys), "16.4 / 62.8 GB", label + "：ok:false 时系统区数值没画出来");
-  assertEqual(countOf(failedWithSys, 'class="' + SYS_NS + '-card"'), 0, label + "：ok:false 仍画了 GPU 卡块");
+  // 0.8.1：反查两种卡类名合计（带进程表的卡挂 -card-hasproc 也不能漏网）
+  assertEqual(
+    cardsOf(failedWithSys).filter((c) => !c.sys).length,
+    0,
+    label + "：ok:false 仍画了 GPU 卡块"
+  );
   const failedBare = render(internals.GpuPanel, { ...panelProps, snapshot: failedSnapshot });
   includes(failedBare, failedSnapshot.reason, label + "：ok:false 无 system 时错误文案丢了");
   assert(sysSlice(failedBare) == null, label + "：ok:false 无 system 却画了系统区");
@@ -1456,37 +1481,136 @@ function atBlock(css, marker) {
 function containerBlock(css) {
   return atBlock(css, "@container dshgp");
 }
-/** @container (max-width: 256px)（卡片自身容器，0.8.0 卡内降级规则在这里）整块。 */
+/** @container (max-width: 280px)（卡片自身容器，卡内降级规则在这里；0.8.1 阈值随新行模板重算）整块。 */
 function cardQueryBlock(css) {
-  return atBlock(css, "@container (max-width: 256px)");
+  return atBlock(css, "@container (max-width: 280px)");
+}
+/** @container (min-width: 281px)（宽卡藏曲线行进度条的那一条）整块。 */
+function wideQueryBlock(css) {
+  return atBlock(css, "@container (min-width: 281px)");
+}
+/** 数 grid-template-columns 值的列数：先把 minmax(a,b) 这种括号段折成 ()，再按空白切分（别只匹配字符串）。 */
+function countGridTracks(value) {
+  const flat = String(value).replace(/\((?:[^()]|\([^()]*\))*\)/g, "()");
+  return flat.trim().split(/\s+/).filter(Boolean).length;
 }
 
 // （0.8.0 改动＋理由：旧断言要求「面板窄 → 藏曲线、.cards 收单列」；现在降级按「卡片自身宽度」的容器查询做，
 // 面板级规则里反而禁止把 .cards 钉成单列——449px 面板要两列并排。断言全部保留，只是换到卡片容器查询块上反查。）
-item("平铺栅格与窄卡降级静态反查：170px 下限、面板窄不钉单列、降级按卡自身容器查询", () => {
+// （0.8.1 改动＋理由：170px auto-fill 栅格会生成放得下的「空轨道」——用户实拍框 4 的右侧大空白根因；
+// 换成 flex 换行＋卡基宽 200（有进程表 320），同行卡自动长满。旧「窄卡行模板首列 ≥24px」断言随新模板作废——
+// 首列现在是 auto（按内容），改用「解析列数＝该行实际子元素数」这条更强的反查代替，意图（标签不被挤掉）保留。）
+item("自适应宽度静态反查（0.8.1）：flex 换行不留空轨道、行模板列数＝子元素数、数值列不钉下限、宽卡藏条只一处", () => {
   assert(injectedCss.length > 0, "没拿到注入的 CSS 文本");
+  const src = readFileSync(clientPath, "utf8");
   includes(injectedCss, "." + SYS_NS + "-sys{", "缺系统卡样式");
   includes(injectedCss, "." + SYS_NS + "-sysval{", "缺 -sysval 样式（数值换行兜底）");
   includes(injectedCss, "." + SYS_NS + "-meterfill-na{", "缺 na 态样式");
   includes(injectedCss, "." + SYS_NS + "-sysmeta{", "缺 -sysmeta 样式（已开机 / 在线名单那一行）");
-  // 要求 1：栅格下限 170px（用户明确选的）；且任何地方都不许再把 .cards 钉成单列
-  assert(new RegExp("\\." + SYS_NS + "-cards\\{display:grid;grid-template-columns:repeat\\(auto-fill,minmax\\(170px,1fr\\)\\)").test(injectedCss), "栅格不是 repeat(auto-fill,minmax(170px,1fr))");
+  // D3：外层必须弹性换行；repeat(auto-fill/fit 是空轨道根，源码与注入 CSS 里都 0 处
+  assert(new RegExp("\\." + SYS_NS + "-cards\\{display:flex;flex-wrap:wrap;gap:8px\\}").test(injectedCss), ".cards 不是 display:flex;flex-wrap:wrap;gap:8px");
+  assertEqual((src.match(/repeat\(auto-/g) || []).length, 0, "源码里还留着 repeat(auto-fill/fit（空轨道根，必须断掉）");
+  assertEqual((injectedCss.match(/repeat\(auto-/g) || []).length, 0, "注入 CSS 里还留着 repeat(auto-fill/fit");
   const cq = containerBlock(injectedCss);
-  assert(cq != null, "没有 @container dshgp 规则");
-  assert(!new RegExp("\\." + SYS_NS + "-cards\\{grid-template-columns:\\s*1fr").test(injectedCss), "还有把 .cards 钉成单列的规则（0.7.0 窄栅格语义已废，449px 面板要两列并排）");
-  assert(!new RegExp("\\." + SYS_NS + "-sys\\{[^}]*margin-bottom").test(injectedCss), "系统卡还带旧横条时代的 margin-bottom");
-  // 卡内降级按「卡自身」容器查询：藏曲线、行布局重排、标签字号收小、小字收拢
+  assert(cq != null, "没有 @container dshgp 规则（窄面板收 gap 6px 还在那）");
+  // A：卡基宽 200（433 面板两列成立 200×2＋8 ≤433）、可长满不超面板；带进程表的卡基宽 320
+  assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*flex:1 1 200px").test(injectedCss), "-card 缺 flex:1 1 200px（弹性基宽）");
+  assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*min-width:200px").test(injectedCss), "-card 缺 min-width:200px（433 面板两列的下限）");
+  assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*max-width:100%").test(injectedCss), "-card 缺 max-width:100%（不许撑破面板）");
+  assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*container-type:inline-size").test(injectedCss), "-card 丢了 container-type:inline-size（卡自身容器查询的地基）");
+  assert(new RegExp("\\." + SYS_NS + "-card-hasproc\\{flex:1 1 320px\\}").test(injectedCss), "缺带进程表卡的 -card-hasproc 基宽 320 规则");
+  // B / D1：行模板列数按解析数＝该行实际子元素数（曲线行 4：标签/曲线/条/数值；精简行 3：标签/条/数值；
+  // 窄卡查询藏曲线后两者都 3 列）。幻影列（列数 > 子元素数）必须断掉。
+  const rowBase = injectedCss.match(new RegExp("\\." + SYS_NS + "-row\\{display:grid;grid-template-columns:([^;}]+)"));
+  const nosBase = injectedCss.match(new RegExp("\\." + SYS_NS + "-row-nos\\{display:grid;grid-template-columns:([^;}]+)"));
+  assert(rowBase != null && nosBase != null, "找不到 -row / -row-nos 的基础行模板");
+  assertEqual(countGridTracks(rowBase[1]), 4, "基础 -row 列数（应 4＝曲线行子元素数；多一列＝幻影列白扔宽度）");
+  assertEqual(countGridTracks(nosBase[1]), 3, "基础 -row-nos 列数（应 3＝精简行子元素数）");
   const cardQ = cardQueryBlock(injectedCss);
-  assert(cardQ != null, "没有卡片自身容器查询（@container (max-width: 256px)）");
+  assert(cardQ != null, "没有卡片自身容器查询（@container (max-width: 280px)）");
+  const rowQ = cardQ.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:([^;}]+)"));
+  const nosQ = cardQ.match(new RegExp("\\." + SYS_NS + "-row-nos\\{grid-template-columns:([^;}]+)"));
+  assert(rowQ != null && nosQ != null, "窄卡查询里没有 -row / -row-nos 的行模板");
+  assertEqual(countGridTracks(rowQ[1]), 3, "窄卡 -row 列数（藏曲线后 3 列）");
+  assertEqual(countGridTracks(nosQ[1]), 3, "窄卡 -row-nos 列数");
+  // D2：数值列不许再有固定下限：任何 grid-template-columns 声明里 minmax(96px / minmax(88px / 钉死前两列都 0 处
+  for (const hay of [[src, "源码"], [injectedCss, "注入 CSS"]]) {
+    const decls = hay[0].match(/grid-template-columns:[^;}"]+/g) || [];
+    assert(decls.length >= 4, hay[1] + "里的行模板列定义少得可疑（正则没抓到？）");
+    for (const d of decls) {
+      assert(!/minmax\((96|88)px/.test(d), hay[1] + "行列定义里还有钉死的数值下限：" + d.trim());
+      assert(!/40px\s+56px/.test(d), hay[1] + "行列定义里又钉死前两列：" + d.trim());
+    }
+  }
+  // D2：标签与数值按内容宽；数值另有 max-width:100% 兜底（不截不断行也不撑破卡）
+  assert(new RegExp("\\." + SYS_NS + "-label\\{[^}]*width:max-content").test(injectedCss), "-label 没有 width:max-content（标签列按内容）");
+  assert(new RegExp("\\." + SYS_NS + "-val\\{[^}]*width:max-content").test(injectedCss), "-val 没有 width:max-content（数值列按内容）");
+  assert(new RegExp("\\." + SYS_NS + "-val\\{[^}]*max-width:100%").test(injectedCss), "-val 没有 max-width:100% 兜底");
+  for (const hay of [[src, "源码"], [injectedCss, "注入 CSS"]]) {
+    assert(!new RegExp("\\." + SYS_NS + "-sysval\\{[^}]*min-width:7\\d+px").test(hay[0]), hay[1] + "里 -sysval 又钉出 min-width:7xpx");
+  }
+  // C4 / D5：宽卡（>280）藏曲线行的条——全 CSS 里 meter display:none 只有这一处，且必须走 -row-curve 标记类；
+  // 精简行（-row-nos）没有标记类，任何宽度都不会被这条误伤；窄卡查询里绝不许出现 meter 隐藏。
+  const wideQ = wideQueryBlock(injectedCss);
+  assert(wideQ != null, "缺宽卡藏条规则（@container (min-width: 281px)）");
+  includes(wideQ, "." + SYS_NS + "-row-curve ." + SYS_NS + "-meter{display:none}", "宽卡规则没走 -row-curve 标记（会误伤精简行的条）");
+  assertEqual((injectedCss.match(new RegExp("\\." + SYS_NS + "-meter\\{display:none\\}", "g")) || []).length, 1, "meter{display:none} 不止一处（只许宽卡＋曲线行这一处）");
   includes(cardQ, "." + SYS_NS + "-spark{display:none}", "窄卡没把迷你曲线让位出去");
-  const cols = cardQ.match(new RegExp("\\." + SYS_NS + "-row\\{grid-template-columns:\\s*(\\d+)px"));
-  assert(cols && Number(cols[1]) >= 24, "窄卡标签列宽度可疑（标签会被挤掉）：" + (cols ? cols[1] + "px" : "没匹配到列定义"));
+  assert(!cardQ.includes("-meter{display:none}"), "窄卡查询里藏了进度条（窄卡必须留条，不能只剩标签和数字）");
+  // 窄卡条下限 28px：20(标签) + 28(条) + 118(最长常见数值 18ch) + 2×6(列距) + 18(卡边框内边距) = 196 ≤ 卡下限 200，留 4px
+  assert(/minmax\(28px,1fr\)/.test(rowQ[1]) && /minmax\(28px,1fr\)/.test(nosQ[1]), "窄卡条下限不是 28px（280 阈值的算法要求 196≤200 不撑破卡）");
   includes(cardQ, "." + SYS_NS + "-label{font-size:", "窄卡没收小标签字号");
   includes(cardQ, "." + SYS_NS + "-sysval{", "窄卡规则里没收拢 -sysval");
   includes(cardQ, "." + SYS_NS + "-sysmeta{", "窄卡规则里没收拢 -sysmeta（已开机 / 在线名单那行要能换行）");
-  // 悬停明细不被裁：系统卡与小字这两层不许设 overflow / contain（-users span 的 title 挂在里面）
+  // 守卫不变：面板级不许钉单列；系统卡不带旧 margin-bottom；系统卡与小字不设 overflow/contain（悬停明细不被裁）
+  assert(!new RegExp("\\." + SYS_NS + "-cards\\{grid-template-columns:\\s*1fr").test(injectedCss), "还有把 .cards 钉成单列的规则（449px 面板要两列并排）");
+  assert(!new RegExp("\\." + SYS_NS + "-sys\\{[^}]*margin-bottom").test(injectedCss), "系统卡还带旧横条时代的 margin-bottom");
   assert(!new RegExp("\\." + SYS_NS + "-sys\\{[^}]*(overflow|contain)\\s*:").test(injectedCss), "系统卡样式设了 overflow/contain，在线名单悬停明细会被裁");
   assert(!new RegExp("\\." + SYS_NS + "-sysmeta\\{[^}]*overflow\\s*:").test(injectedCss), "-sysmeta 设了 overflow，在线名单悬停明细会被裁");
+  return true;
+});
+
+// （proc-overflow：带进程表的卡被六列表格 min-content 撑破——实测 269px 卡溢出 42px、205px 卡溢出 85px。
+// 修法＝窄卡（≤360）藏「运行时长」列＋进程块兜底横滚。本条正反都查。）
+item("进程表溢出兜底静态反查（proc-overflow）：窄卡藏时长列、宽卡不藏、-procs 可横滚、卡不许 overflow", () => {
+  const src = readFileSync(clientPath, "utf8");
+  const timeQ = atBlock(injectedCss, "@container (max-width: 360px)");
+  assert(timeQ != null, "缺窄卡藏时长列的容器查询（@container (max-width: 360px)）");
+  includes(timeQ, "." + SYS_NS + "-col-time{display:none}", "360 查询里没把时长列让位出去");
+  const wideQ = wideQueryBlock(injectedCss);
+  assert(wideQ != null && !wideQ.includes("-col-time"), "宽卡查询里也藏了时长列（宽卡应当保留）");
+  assertEqual((injectedCss.match(new RegExp("\\." + SYS_NS + "-col-time\\{display:none\\}", "g")) || []).length, 1, "-col-time{display:none} 不止一处（宽卡必须留时长列）");
+  // 源码里的类名片段长这样："." + NS + "-procs{…}——所以源码侧按引号开头的片段找，注入 CSS 侧按完整类名找
+  assert(new RegExp('"-procs\\{[^}]*overflow-x:auto').test(src), "源码里 -procs 没有 overflow-x:auto（长内容会把卡撑破）");
+  assert(new RegExp("\\." + SYS_NS + "-procs\\{[^}]*overflow-x:auto").test(injectedCss), "注入 CSS 里 -procs 没有 overflow-x:auto");
+  assertEqual((src.match(/"-card(-hasproc)?\{[^}]*overflow/g) || []).length, 0, "源码卡类名规则里出现了 overflow（会裁悬停 title / 确认条）");
+  assertEqual((injectedCss.match(new RegExp("\\." + SYS_NS + "-card(-hasproc)?\\{[^}]*overflow", "g")) || []).length, 0, "注入 CSS 卡类名规则里出现了 overflow（会裁悬停 title / 确认条）");
+  return true;
+});
+
+// （sticky-action：实测 269px 卡要横滚 5px、205px 卡要滚 51px 才够到「结束」按钮——卡不破但操作被滚走。
+// 修法＝末列 sticky 常驻。本条正反成对：规则恰好一处＋背景不透明＋单格行排除，缺一红。）
+item("操作列常驻静态反查（sticky-action）：末列 sticky＋不透明背景＋确认条/跨格行排除", () => {
+  const re = new RegExp("\\." + SYS_NS + "-table th:last-child,\\." + SYS_NS + "-table td:last-child\\{([^}]*)\\}");
+  const m = injectedCss.match(re);
+  assert(m != null, "缺末列常驻规则（-table th:last-child,-table td:last-child{position:sticky;right:0;…}）");
+  assert(/position:sticky/.test(m[1]) && /right:0/.test(m[1]), "常驻规则没写 position:sticky;right:0");
+  assert(/background:/.test(m[1]) && !/background:\s*(transparent|none)/.test(m[1]), "常驻格背景缺失或透明（滚过去的内容会从按钮底下透出来）");
+  assert(/box-shadow|border-left/.test(m[1]), "常驻格缺 1px 分隔（滚动时内容会从按钮边缘看穿）");
+  // 恰好各一处：重复的 :last-child 规则＝行为不可预期，判红
+  assertEqual((injectedCss.match(/th:last-child/g) || []).length, 1, "th:last-child 出现不止一处（常驻规则应恰好一条）");
+  assertEqual((injectedCss.match(/td:last-child/g) || []).length, 1, "td:last-child 出现不止一处（常驻规则应恰好一条）");
+  // 排除写法二选一（position:static 覆盖，或选择器 :not 排除）——确认条与跨格单格行都不许被 sticky 误伤
+  assert(
+    /-confirmtrow[^{]*\{[^}]*position:static/.test(injectedCss) || /:not\([^)]*confirmtrow/.test(injectedCss),
+    "确认条那格没被排除在 sticky 之外（position:static 覆盖或选择器排除，二选一）"
+  );
+  assert(
+    new RegExp("\\." + SYS_NS + "-sub[^{]*\\{[^}]*position:static").test(injectedCss) || /:not\([^)]*-sub/.test(injectedCss),
+    "「更多 / 暂无进程」跨格行没被排除（sticky 会把整行格子推位）"
+  );
+  // 反向守卫：兜底横滚不许被这刀撤掉（长名字仍要能滚）
+  assert(new RegExp("\\." + SYS_NS + "-procs\\{[^}]*overflow-x:auto").test(injectedCss), "-procs 的 overflow-x:auto 被撤了（长内容仍需要横滚兜底）");
   return true;
 });
 
@@ -1513,7 +1637,7 @@ function narrowUserColStaticAssertions(css, src) {
   assert(/\.dsh-gpu-top-user\{max-width:14ch;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/.test(css), "用户格没有 14ch 上限＋省略号（长用户名会把表撑破）");
   assert(/\.dsh-gpu-top-name\{max-width:22ch;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/.test(css), "进程名没有 22ch 上限＋省略号（长进程名会把表撑破）");
   const cardQ = cardQueryBlock(css);
-  assert(cardQ != null, "没有卡片自身容器查询（@container (max-width: 256px)）");
+  assert(cardQ != null, "没有卡片自身容器查询（@container (max-width: 280px)）");
   assert(/\.dsh-gpu-top-user\{max-width:10ch\}/.test(cardQ), "窄卡里用户上限没收紧到 10ch");
   assert(/\.dsh-gpu-top-name\{max-width:16ch\}/.test(cardQ), "窄卡里进程名上限没收紧到 16ch");
   assert(/\.dsh-gpu-top-num\{[^}]*white-space:nowrap/.test(css), "数值列没 nowrap（数字会折行）");
@@ -1640,7 +1764,8 @@ function minimalRenderAssertions(render, label) {
   assertEqual(countOf(lean, 'class="' + SYS_NS + '-card"'), 4, label + "：精简模式卡块数");
   assertEqual(countOf(lean, ">" + t("util") + "<"), 4, label + "：精简模式利用率行标签个数");
   assertEqual(countOf(lean, SYS_NS + "-row-nos"), 4, label + "：精简模式利用率行没用无曲线布局（-row-nos）");
-  assertEqual(countOf(lean, 'class="' + SYS_NS + '-row"'), 2, label + "：精简模式卡里残留带曲线的仪表行（2 只许是系统区的）");
+  // 0.8.1：带曲线的行现在挂 -row-curve 标记类（宽卡藏条留曲线的选择器靠它），裸 -row" 精确匹配不再命中——改按标记类计数。
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-row ' + SYS_NS + '-row-curve"'), 2, label + "：精简模式卡里残留带曲线的仪表行（2 只许是系统区的）");
   assertEqual(countOf(lean, 'class="' + SYS_NS + '-meter"'), 6, label + "：精简模式进度条个数（4 卡利用率 + 系统区 2 条）");
   includes(lean, "RTX 4090", label + "：精简模式卡名丢了");
   includes(lean, "P0", label + "：精简模式卡上状态徽标丢了");
@@ -1846,6 +1971,108 @@ item("平铺布局渲染反查：系统卡进栅格、顺序与坏快照兜底�
 item("平铺布局渲染反查：同上（MINI 自带渲染器）", () => {
   return usingMiniReact
     ? tilingRenderAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
+/**
+ * 0.8.1 行结构与挂载反查（D4 / D5）：
+ * - 带曲线的行（-row-curve 标记）DOM 里必须同时有 -spark 与 -meter 两个节点（CSS 二选一，不是 JS 二选一）；
+ * - 精简行（-row-nos）不含标记类，条照旧；全局「每行一个标签/条/数值」成对，配合列数解析＝子元素数；
+ * - 带进程表的卡挂 -card-hasproc（夹具里只有 gpus[0]/[1] 有进程）；精简或空进程列表不挂；系统卡永不挂。
+ */
+function rowStructureAssertions(render, label) {
+  const curveCls = 'class="' + SYS_NS + "-row " + SYS_NS + '-row-curve"';
+  const nosCls = 'class="' + SYS_NS + "-row " + SYS_NS + '-row-nos"';
+  const detail = render(internals.GpuPanel, { ...panelProps, snapshot: sysSnapshot, prefs: { ...panelProps.prefs, minimal: false } });
+  const lean = render(internals.GpuPanel, { ...panelProps, snapshot: sysSnapshot, prefs: { ...panelProps.prefs, minimal: true } });
+  // 行数：详细 4 卡×4 行 + 系统区 2 行；精简只剩系统区 2 条曲线行 + 4 条精简行
+  assertEqual(countOf(detail, curveCls), 18, label + "：详细模式带曲线行数（期望 4 卡×4 行＋系统区 2 行）");
+  assertEqual(countOf(detail, nosCls), 0, label + "：详细模式出现精简行布局");
+  assertEqual(countOf(lean, curveCls), 2, label + "：精简模式带曲线行数（只许系统区 2 条）");
+  assertEqual(countOf(lean, nosCls), 4, label + "：精简模式精简行数（4 卡利用率行）");
+  // D5：曲线与条两个节点同时在场——曲线数＝曲线行数；条数＝全部行数（精简行也有条）
+  assertEqual(countOf(detail, 'class="' + SYS_NS + '-spark"'), countOf(detail, curveCls), label + "：曲线节点数≠带标记行数");
+  assertEqual(countOf(detail, 'class="' + SYS_NS + '-meter"'), countOf(detail, curveCls) + countOf(detail, nosCls), label + "：详细模式不是每行都有 -meter（宽卡藏条靠 CSS，不靠不渲染）");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-spark"'), countOf(lean, curveCls), label + "：精简模式曲线节点数≠带标记行数");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-meter"'), countOf(lean, curveCls) + countOf(lean, nosCls), label + "：精简模式不是每行都有 -meter（窄卡藏曲线后必须有条顶上）");
+  // 列数＝子元素数的成对（结构侧）：每行恰好一个标签与一个数值 → 标签/数值个数＝行数
+  assertEqual(countOf(detail, 'class="' + SYS_NS + '-label"'), countOf(detail, curveCls) + countOf(detail, nosCls), label + "：每行一个标签的约定破了（行数与标签数不符）");
+  assertEqual(countOf(detail, 'class="' + SYS_NS + '-val'), countOf(detail, curveCls) + countOf(detail, nosCls), label + "：每行数值的约定破了（行数与数值数不符）");
+  // D4：-card-hasproc 挂载——详细且有进程（夹具 2/4）挂 2 张；空进程（另 2 张）不挂；精简全不挂；系统卡永不挂
+  assertEqual(countOf(detail, 'class="' + SYS_NS + "-card " + SYS_NS + '-card-hasproc"'), 2, label + "：带进程表的卡挂 -card-hasproc 的张数（夹具 4 卡里 2 张有进程）");
+  assertEqual(countOf(detail, 'class="' + SYS_NS + '-card"'), 2, label + "：空进程列表的卡也被挂了修饰类（应当保持裸 -card）");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + "-card " + SYS_NS + '-card-hasproc"'), 0, label + "：精简模式（showProcesses 仍为 true）也挂了 -card-hasproc");
+  assertEqual(countOf(lean, 'class="' + SYS_NS + '-card"'), 4, label + "：精简模式裸卡块数");
+  assertEqual(countOf(detail, SYS_CARD_CLS), 2, label + "：系统卡类名不该带 -card-hasproc（系统卡没有进程表）");
+  assertEqual(countOf(lean, SYS_CARD_CLS), 2, label + "：精简模式系统卡类名同样不许挂 -card-hasproc");
+  return true;
+}
+
+item("行结构与 -card-hasproc 挂载（0.8.1）：曲线行同时渲染条与曲线、挂载条件正反都验（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return rowStructureAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("行结构与 -card-hasproc 挂载（0.8.1）：同上（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? rowStructureAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
+});
+
+/**
+ * proc-overflow 表格形状反查（正反成对）：
+ * - 表头列数 == 每条普通进程行的格子数 == 确认条 colSpan（同一夹具三个数必须相等；
+ *   窄卡里 CSS 把时长列整行同步藏掉一格，DOM 对齐关系不变、不会错位）；
+ * - 时长列（表头＋格子）挂 -col-time 标记类；
+ * - 时长文本同时存在于行的 title 里（窄卡藏列后悬停仍可见）。
+ */
+function tableShapeAssertions(render, label) {
+  const t = makeT("zh");
+  const procs = snapshot.gpus[1].processes; // 夹具：111 走确认条、222 普通行
+  const markup = String(render(internals.ProcessTable, {
+    processes: procs,
+    limit: 30,
+    t,
+    killState: {},
+    allowKill: true,
+    confirmPid: 111,
+    onRequest: () => {},
+    onAsk: () => {},
+    onCancel: () => {}
+  }));
+  const ths = (markup.match(/<th\b/g) || []).length;
+  assertEqual(ths, 6, label + "：表头列数（含时长列六列）");
+  let normalRows = 0;
+  const confirmSpans = [];
+  const trRe = /<tr\b[^>]*>[\s\S]*?<\/tr>/g;
+  let m;
+  while ((m = trRe.exec(markup))) {
+    const row = m[0];
+    if (row.includes(SYS_NS + "-confirmtrow") || row.includes(SYS_NS + "-sub")) {
+      // 确认条与「更多 / 暂无进程」都是 colspan 行：跨度必须等于表头列数
+      const cs = /[cC]ol[Ss]pan="(\d+)"/.exec(row);
+      confirmSpans.push(cs ? Number(cs[1]) : NaN);
+    } else if (row.includes("<td")) {
+      // 只查带格子的行（thead 那一行没有 td，不参与三相等）
+      assertEqual((row.match(/<td\b/g) || []).length, ths, label + "：某条普通行的格子数≠表头列数（藏列/ colspan 会错位）");
+      normalRows++;
+    }
+  }
+  assertEqual(normalRows, 1, label + "：夹具普通行数（111 确认、222 留普通行）");
+  assertEqual(confirmSpans.join(","), "6", label + "：确认条 colSpan 应等于表头列数");
+  // 时长列带标记类（表头一格＋普通行格子一格）；藏列靠它
+  assertEqual(countOf(markup, SYS_NS + "-col-time"), 2, label + "：-col-time 标记个数（表头＋普通行时长格应为 2）");
+  // 时长文本在行 title 里（CSS 藏列后悬停可见）
+  assert(new RegExp("<tr\\b[^>]*title=\"[^\"]*" + t("colUptime")).test(markup), label + "：进程行 title 里没有时长段");
+  return true;
+}
+
+item("进程表形状与时长列 title（proc-overflow）：列数三相等＋标记＋title（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return tableShapeAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("进程表形状与时长列 title（proc-overflow）：同上（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? tableShapeAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
     : SKIP;
 });
 
