@@ -75,12 +75,19 @@ explains why instead of erroring.
   no error, no registration — and the right-column tab is unaffected. When both places are visible,
   each runs its own poll, gated by its own visibility.
 
-Polling stops while the tab is not in the foreground, and several sessions share one
-collection (700 ms host-side cache with single-flight).
+Polling stops when the panel is hidden. Local collection uses a 700 ms cache.
+
+### Remote connections (0.10.0)
+
+- Configure system OpenSSH for the account running DSH (`%USERPROFILE%\.ssh\config` on Windows). Verify the host key and check that `ssh -o BatchMode=yes ALIAS nvidia-smi` works without prompts. The target is a Linux host with NVIDIA drivers and standard system utilities; no remote service is installed.
+- Each DSH host instance normally keeps one connection per alias. Panels share in-flight samples and cache them according to the fastest active polling interval. No requests means no sampling; idle links close after about 30 seconds. Changes to the main config file invalidate connections and snapshots on the next access. Aliases declared only in `Include` files are not listed.
+- CPU uses a 120 ms baseline on the first frame, then consecutive readings. Only GPU PIDs are queried: process details refresh on PID changes or every 5 seconds, logins every 10 seconds, GPU models and driver/CUDA versions every 60 seconds. Uptime and process ages advance between checks.
+- Failures mark old readings as stale. Retries back off through 1, 2, 4, 8, 15 and 30 seconds. If stdin closes or the first sample times out, a combined one-shot command can take over; persistent mode is probed again after about a minute. SSH authentication and host key checks remain in effect.
 
 ## Install (pick exactly one)
 
-Supported dsh versions: `>=0.2.2-rc.5 <0.4.0-0` (declared in `package.json` under `engines.dsh`, so an
+Use `github:zhangjun1996/dsh-gpu-top#v0.10.0` in the plugin manager instead of a manual copy.
+Supported dsh versions: `>=0.2.2-rc.5 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0` (declared in `package.json` under `engines.dsh`, so an
 incompatible runtime skips the bundle instead of half-running it). The login gate on all four routes
 follows the runtime: on 0.2.x the plugin calls `connection.requestRejection(req)` itself to check
 Host/Origin and the login session; **on 0.3.x that method no longer exists**, so the plugin registers
@@ -166,7 +173,7 @@ under `dsh-gpu-top:prefs`.
 - `GET /dsh-gpu-top/snapshot` — one snapshot (700 ms cache; failures return `ok:false` + reason, re-probed after 5 minutes)
 - `POST /dsh-gpu-top/kill` — `{pid, signal:"term"|"kill"}`; a pid is accepted only if it appears in the latest local snapshot's process list
 - `GET /dsh-gpu-top/hosts` — allowed SSH `Host` aliases; private keys and raw config are never returned
-- `GET /dsh-gpu-top/remote-snapshot?host=<alias>` — read-only remote GPU and system state through an allowed alias; remote kill is disabled
+- `GET /dsh-gpu-top/remote-snapshot?host=<alias>&pollMs=1000` — read-only; interval optional. `stale:true` marks old readings, `retryAfterMs` gives the retry delay, `processesUnavailable:true` distinguishes an unavailable list from an idle GPU.
 
 ### Access control (important)
 
@@ -225,16 +232,16 @@ never contains `NaN` or `undefined`.
 ```
 node selfcheck.mjs          # host half: real nvidia-smi, cache, bounded exit, kill guard
 node selfcheck-client.mjs   # client half: registration args, static render, pure helpers, URL prefix
+node --test selfcheck-pool.mjs selfcheck-script.mjs
+node selfcheck-ssh.mjs gpu-a  # optional live alias, requires React + react-dom; CHECK_IDLE=1 tests idle shutdown
 ```
 
-Current size: host half **up to 121 checks** (one check cross-checks a live login session by name and
-skips — showing 120 — when the machine has none to match; including an injected fake `sysInfo` + fake platform to walk the
+Host checks include an injected fake `sysInfo` + fake platform to walk the
 win32 and darwin paths, a static rule that `/proc` literals must be absent, and `userInfo()` throwing
 so only `user` goes null; 45 of them cover the login list — generated utmp fixtures for the field
 offsets, non-login record filtering, a ragged tail, `tv_sec = 0`, both time layouts, the 32-session cut,
 "empty file" vs "cannot read", the 5s cache reading the file once, plus a line-by-line cross-check
-against `who`); client half **64 checks** (11 marked SKIP because this machine has no
-react/react-dom — never faked). Both suites carry anti-fake-green rules: every `*Assertions` function
+against `who`. The client selects tests based on React availability and labels unused checks SKIP. Every `*Assertions` function
 must actually be called, and a commented-out call does not count.
 
 ## Known limits

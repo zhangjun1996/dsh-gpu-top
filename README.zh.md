@@ -56,14 +56,21 @@ Linux/macOS/Windows 走同一份代码。没有 NVIDIA 驱动或找不到 `nvidi
   （底栏最低 120px、可拖动高度，面板在自己内部滚动）。没装那个插件时这段完全不发生
   ——不报错、不注册，右侧页签照旧。两边同时可见时各有自己的轮询（各自按可见性门控）。
 
-页签被切走或面板收起时自动停止刷新；多个会话同时打开也只共享一份采集（宿主侧 700ms 缓存）。
+切走或收起页签后停止轮询。本机采集缓存 700ms，远程按下列规则共享。
+
+### 远程连接（0.10.0）
+
+- 在运行 DSH 的账号下配置系统 OpenSSH（Windows：`%USERPROFILE%\.ssh\config`）。先核对主机指纹并确保 `ssh -o BatchMode=yes 别名 nvidia-smi` 不用交互即可成功。目标为装有 NVIDIA 驱动和常用系统工具的 Linux 主机，不需要安装远程服务。
+- 同一 DSH 宿主内，每个 SSH 别名正常只保持一条连接。按最近活跃面板的最快刷新档位共享结果；没有请求就不采样，空闲约 30 秒关闭。主配置文件变化后下一次访问会清除连接和快照；`Include` 中的别名不会单独列出。
+- CPU 首帧间隔 120ms 读两次，以后使用相邻两帧。只查询 GPU 进程的 PID，进程集合变化或每 5 秒补查详情；在线名单约 10 秒、显卡型号和驱动/CUDA 版本约 60 秒更新。开机时长和进程时长在两次查询间推算。
+- 失败时标明旧数据已过期，按 1、2、4、8、15、30 秒逐步延长重试间隔。若标准输入被关闭或首帧超时，会尝试单次合并查询，约一分钟后再探测长连接。不会放宽 SSH 身份或主机密钥校验。
 
 ## 挂载方式（二选一）
 
-适用的 dsh 版本：`>=0.2.2-rc.5 <0.4.0-0`（写在 `package.json` 的 `engines.dsh` 里，装了不兼容的版本会被跳过而不是硬跑）。
-两条路由的登录校验口径随版本不同：0.2.x 上由插件自己调 `connection.requestRejection(req)` 校验来源与登录；
+可在插件管理器中安装 `github:zhangjun1996/dsh-gpu-top#v0.10.0`，不要同时手工挂载。声明的 DSH 版本：`>=0.2.2-rc.5 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`。
+四条路由的登录校验口径随版本不同：0.2.x 上由插件自己调 `connection.requestRejection(req)` 校验来源与登录；
 **0.3.x 起这个方法已经没有了**，插件改成注册路由时显式带 `auth: "required"`，登录校验由平台做（0.3.x 里不写也默认 required）。
-两者都没有的怪 profile 里，这两条路由一律拒绝，不会裸奔。
+两者都没有时，所有路由一律拒绝。
 
 ### A. 手工挂载（本机现在用的方式，不跑 pnpm）
 
@@ -146,7 +153,7 @@ git 来源「不列版本」（`installed from Git, which lists no versions`）�
 - `GET /dsh-gpu-top/snapshot` — 一份快照（宿主侧缓存 700ms，失败时返回 `ok:false` + 原因，5 分钟后重探）
 - `POST /dsh-gpu-top/kill` — `{pid, signal:"term"|"kill"}`；只有出现在最近一次本机快照进程列表里的 pid 才会被接受
 - `GET /dsh-gpu-top/hosts` — 读取并返回可选的 SSH `Host` 别名，不返回私钥或原始配置
-- `GET /dsh-gpu-top/remote-snapshot?host=<alias>` — 使用已允许的 Host 别名采集远程只读状态；远程不支持 kill
+- `GET /dsh-gpu-top/remote-snapshot?host=<alias>&pollMs=1000` — 只读，刷新间隔可省略。`stale:true` 表示旧数据，`retryAfterMs` 为重试等待毫秒数，`processesUnavailable:true` 表示进程采集失败而非空闲。
 
 ### 访问控制（重要）
 
@@ -195,16 +202,16 @@ git 来源「不列版本」（`installed from Git, which lists no versions`）�
 ## 自检
 
 ```
-cd /home/zhangjun/Documents/deepseek-harness/default-workspace/dsh-gpu-top
+node --test selfcheck-pool.mjs selfcheck-script.mjs
+node selfcheck-ssh.mjs gpu-a  # 可选：真实 SSH 别名，需要 React 和 react-dom；设置 CHECK_IDLE=1 验证空闲关闭
 node selfcheck.mjs          # 宿主半：真跑 nvidia-smi，验缓存/有界出口/杀进程闸门
 node selfcheck-client.mjs   # 客户端半：验注册参数、静态渲染、纯函数与 URL 前缀
 ```
 
-当前规模：宿主半 **最多 123 项**（有 1 项按本机登录会话点名对照，没有可对照会话时跳过、显示 122；含注入假 `sysInfo`+假平台跑 win32 / darwin 两条路径、远程固定脚本之外不允许新增 `/proc` 读取、
+宿主自检（含注入假 `sysInfo`+假平台跑 win32 / darwin 两条路径、远程固定脚本之外不允许新增 `/proc` 读取、
 `userInfo()` 抛错只让 `user` 变空；另有登录名单 45 项：自造 utmp 二进制夹具验字段偏移／非登录类型过滤／
 尾部残缺／`tv_sec=0`／两种时间布局／33 条截断／空文件与读不到两种状态／缓存只读一次，并与 `who` 逐条对数）；
-客户端半 **64 项**（11 项因本机没有 react/react-dom 明确标 SKIP，
-不伪造）。两边都带「防假绿」断言：每个 `*Assertions` 函数必须真被调用，注释掉的调用不算。
+客户端按 React 是否可用选择渲染测试，未执行项标 SKIP。每个 `*Assertions` 函数必须真被调用，注释掉的调用不算。
 
 ## 已知边界
 
