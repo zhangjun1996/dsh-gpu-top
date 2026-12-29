@@ -16,10 +16,10 @@ explains why instead of erroring.
 
 - Header: status dot, pause/resume, refresh interval (0.5s/1s/2s/5s/10s), sort order
   (index / VRAM / utilization), process-table toggle, **Minimal toggle**, driver + CUDA version, last sample time.
-- **Minimal toggle** (off by default): when on, only the CPU and memory meters plus each GPU's
-  utilization remain — the VRAM, temperature and power rows, the per-card sparklines, the driver /
-  CUDA / last-sample text and the process table all disappear (the stored process-table setting is
-  untouched, so switching back restores it). The `up … · online N users: …` line still shows.
+- **Minimal toggle** (off by default): keeps CPU, memory and GPU utilization visible while hiding
+  VRAM, temperature, power, GPU sparklines and driver / CUDA / last-sample text. On SSH hosts the
+  Processes toggle still controls the table. Locally, Minimal hides the table without changing its
+  saved setting. The `up … · online N users: …` line still shows.
   (It lives in the CPU card's small print now.)
   This switch is stored **per surface**: one for the right-side tab, one for the bottom bar, so they
   remember independently; every other switch stays shared globally.
@@ -29,7 +29,7 @@ explains why instead of erroring.
   stops automatic opening for new conversations.
 - **SSH hosts**: the host selector reads `Host` aliases from the host machine's `~/.ssh/config` (wildcards are
   ignored), and GitHub/GitLab/Bitbucket/Codeberg/Gitee hosting aliases are excluded. Selecting an alias reuses its configured `IdentityFile` and runs only
-  fixed read-only commands for remote GPU, hostname, CPU-core count, memory, uptime, logged-in users and GPU-process data. Private-key contents
+  fixed read-only commands for remote GPU, hostname, CPU count and utilization, memory, uptime, logged-in users and GPU-process data. Linux CPU utilization uses two closely spaced `/proc/stat` samples; unavailable readings show as “—”, not 0%. Private-key contents
   are never shown or returned, and remote process killing is disabled. Connection failures, unknown aliases and
   missing `nvidia-smi` are reported in the panel; local monitoring remains available.
 - **CPU and memory are cards too, wrapping in the same row as the GPU cards** (since 0.8.1 the layout
