@@ -2409,7 +2409,7 @@ const switchError = await (async () => {
     render();
     assertEqual(calls.length, 2, "切换远程后被本机取数阻塞");
     assert(calls[0].opts.signal.aborted, "本机取数未取消");
-    includes(calls[1].url, "/proxy/3080/dsh-gpu-top/remote-snapshot?host=5995wx", "远程地址不对");
+    includes(calls[1].url, "/proxy/3080/dsh-gpu-top/remote-snapshot?host=5995wx&pollMs=", "远程地址不对");
     calls[1].resolve({ ok: true, json: async () => remoteSample });
     await new Promise(resolve => setImmediate(resolve));
     calls[0].resolve({ ok: true, json: async () => snapshot });
@@ -2427,6 +2427,202 @@ const switchError = await (async () => {
 })();
 item("切换远程不受本机取数阻塞，迟到结果不覆盖，结束请求被拦截", () => {
   if (switchError) throw switchError;
+  return true;
+});
+
+/** 用假时钟推进真正的 GpuTabBody effect，不等墙钟、不访问网络。 */
+async function checkRemotePolling(run) {
+  const slots = {}, calls = [], timers = new Map();
+  const tab = new AbortController();
+  const sessionId = "remote-poll-behavior";
+  const hostKey = "dsh-gpu-top:host:" + sessionId;
+  const prefsKey = "dsh-gpu-top:prefs";
+  const minimalKey = "dsh-gpu-top:minimal.tab";
+  const keys = [hostKey, prefsKey, minimalKey];
+  const oldValues = keys.map((key) => fakeLocalStorage.getItem(key));
+  const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout, realNow = Date.now;
+  let now = 10000, nextId = 0;
+  const advance = (ms) => {
+    const target = now + ms;
+    for (;;) {
+      const next = [...timers].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      timers.delete(id);
+      now = timer.at;
+      timer.fn();
+    }
+    now = target;
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const reply = async (data, call = calls.at(-1)) => {
+    call.resolve({ ok: true, json: async () => data });
+    await settle();
+  };
+  const render = () => {
+    hooksReact.__begin(slots);
+    const el = hooksInternals.GpuTabBody({ ctx: bottomCtx, sessionId, useTabInfo: () => ({ tab: { visible: true, signal: tab.signal } }) });
+    hooksReact.__commit();
+    return { bar: el.props.children[0].props, panel: el.props.children.at(-1).props };
+  };
+  try {
+    fakeLocalStorage.setItem(hostKey, "server one");
+    fakeLocalStorage.setItem(prefsKey, JSON.stringify({ pollMs: 500, paused: false }));
+    fakeLocalStorage.removeItem(minimalKey);
+    Date.now = () => now;
+    globalThis.setTimeout = (fn, ms) => {
+      const id = ++nextId;
+      timers.set(id, { fn, at: now + ms });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => timers.delete(id);
+    hooksFetch = (url, opts) => new Promise((resolve, reject) => calls.push({ url, opts, resolve, reject }));
+    await run({ calls, timers, tab, advance, settle, reply, render });
+  } catch (error) {
+    return error;
+  } finally {
+    hooksReact.__unmount(slots);
+    hooksFetch = null;
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    Date.now = realNow;
+    keys.forEach((key, i) => oldValues[i] == null ? fakeLocalStorage.removeItem(key) : fakeLocalStorage.setItem(key, oldValues[i]));
+  }
+}
+
+const renderedPollingPanel = (panel, minimal) => renderElement(injectedReact.createElement(internals.GpuPanel, {
+  ...panel, prefs: { ...panel.prefs, minimal }
+}));
+const streamSample = {
+  ...remoteSample,
+  driver: "550.54.14", cuda: "12.4", system: { cpuPct: 14, memUsedMiB: 256, memTotalMiB: 1024 },
+  gpus: [{ ...remoteSample.gpus[0], name: "NVIDIA RTX A6000" }]
+};
+const streamPollingError = await checkRemotePolling(async ({ calls, timers, tab, advance, settle, reply, render }) => {
+  render();
+  assertEqual(calls.length, 1, "远程首帧没立即请求");
+  assertEqual(calls[0].url, "https://example.com/proxy/3080/dsh-gpu-top/remote-snapshot?host=server%20one&pollMs=500", "没有发送当前刷新间隔或主机没编码");
+  advance(100);
+  await reply(streamSample);
+  let { bar, panel } = render();
+  const barMarkup = renderElement(injectedReact.createElement(internals.ControlBar, bar));
+  includes(barMarkup, "550.54.14", "驱动没用快照字段");
+  includes(barMarkup, "CUDA 12.4", "CUDA 没用快照字段");
+  for (const minimal of [false, true]) {
+    includes(renderedPollingPanel(panel, minimal), "NVIDIA RTX A6000", "未显示快照里的真实型号");
+  }
+  const checkHistory = (util, cpu) => {
+    const history = render().panel.history;
+    assertEqual(JSON.stringify(history["#0"].util), JSON.stringify(util), "GPU 曲线点不对");
+    assertEqual(JSON.stringify(history[internals.SYS_KEY].cpu), JSON.stringify(cpu), "CPU 曲线点不对");
+  };
+  checkHistory([83], [14]);
+  advance(399);
+  assertEqual(calls.length, 1, "正常刷新提前发请求");
+  advance(1);
+  assertEqual(calls.length, 2, "正常刷新从响应收到算，额外叠加了网络延迟");
+  await reply({ ...streamSample });
+  checkHistory([83], [14]);
+  advance(500);
+  advance(100);
+  await reply({ ...streamSample, ts: 101, stale: true, retryAfterMs: 2400 });
+  checkHistory([83], [14]);
+  for (const minimal of [false, true]) {
+    const html = renderedPollingPanel(render().panel, minimal);
+    includes(html, "上次数据已过期", "过期快照没提示");
+    const top = render().bar;
+    includes(renderElement(injectedReact.createElement(internals.ControlBar, { ...top, prefs: { ...top.prefs, minimal } })), " · 已过期", "下方卡片滚动时顶栏缺少过期标记");
+    includes(html, "自动重试间隔：2.4 秒", "没有展示后端建议的等待时间");
+    includes(html, ">83%<", "没保留过期快照供查看");
+  }
+  ({ bar } = render());
+  bar.setPrefs({ ...bar.prefs, paused: true });
+  ({ bar, panel } = render());
+  assertEqual(timers.size, 0, "暂停后退避定时器仍在");
+  includes(renderedPollingPanel(panel, true), "已暂停重试", "暂停后仍提示马上重试");
+  advance(500);
+  bar.setPrefs({ ...bar.prefs, paused: false, pollMs: 2000 });
+  render();
+  advance(1899);
+  assertEqual(calls.length, 3, "暂停/改间隔后提前跳过服务端退避");
+  advance(1);
+  assertEqual(calls.length, 4, "退避结束后没发请求");
+  assertEqual(new URL(calls[3].url).searchParams.get("pollMs"), "2000", "调整刷新间隔后 URL 没更新");
+  await reply({ ok: false, reason: "远程尚未准备好", retryAfterMs: 3500, ts: 999 });
+  assertEqual(render().panel.snapshot.ts, 101, "错误响应的时间替换了最后采样时间");
+  for (const minimal of [false, true]) {
+    const html = renderedPollingPanel(render().panel, minimal);
+    includes(html, "上次数据已过期", "无数据响应掩盖过期状态");
+    includes(html, "远程尚未准备好", "没有展示后端原因");
+    includes(html, "自动重试间隔：3.5 秒", "无数据响应没有按后端建议重试");
+  }
+  advance(3499);
+  assertEqual(calls.length, 4, "无数据时提前重试");
+  advance(1);
+  assertEqual(calls.length, 5, "无数据时没有按时重试");
+  calls[4].reject(new Error("network down"));
+  await settle();
+  for (const minimal of [false, true]) {
+    const html = renderedPollingPanel(render().panel, minimal);
+    includes(html, "上次数据已过期", "网络失败掩盖了过期状态");
+    includes(html, "连不上宿主路由", "网络错误没有明确提示");
+    includes(html, "自动重试间隔：2 秒", "网络错误没按刷新间隔重试");
+  }
+  checkHistory([83], [14]);
+  advance(2000);
+  assertEqual(calls.length, 6, "网络失败后没有重试");
+  await reply({ ...streamSample, ts: 102, processesUnavailable: true });
+  checkHistory([83, 83], [14, 14]);
+  for (const minimal of [false, true]) {
+    const html = renderedPollingPanel(render().panel, minimal);
+    includes(html, "暂时读不到远程进程列表", "进程不可用没有明确提示");
+    includes(html, ">83%<", "进程不可用不应影响 GPU 核心指标");
+    assert(!html.includes("上次数据已过期"), "恢复后仍提示过期");
+    assert(!html.includes("123456") && !html.includes("没有占用显存的进程"), "查询失败被画成了正常进程表");
+  }
+  advance(2000);
+  assertEqual(calls.length, 7, "恢复后刷新没继续");
+  tab.abort();
+  assert(calls[6].opts.signal.aborted, "关页签没取消在途请求");
+  assertEqual(timers.size, 0, "关页签没清掉请求超时计时器");
+  await reply({ ...streamSample, ts: 103 });
+  assertEqual(timers.size, 0, "关页签后迟到响应重新排了请求");
+  checkHistory([83, 83], [14, 14]);
+});
+item("远程轮询：间隔、去重、过期、服务端退避、暂停、网络失败、恢复和关页签", () => {
+  if (streamPollingError) throw streamPollingError;
+  return true;
+});
+
+const noSampleError = await checkRemotePolling(async ({ calls, timers, advance, settle, reply, render }) => {
+  render();
+  await reply({ ok: false, reason: "未收到首帧", retryAfterMs: 8000, ts: 999 });
+  const { bar, panel } = render();
+  for (const minimal of [false, true]) {
+    const html = renderedPollingPanel(panel, minimal);
+    includes(html, "未收到首帧", "首帧还没拿到时未显示原因");
+    includes(html, "自动重试间隔：8 秒", "首帧重试没有提示等待时间");
+    assert(!html.includes("上次数据已过期"), "从没拿到数据却提示上次数据过期");
+  }
+  bar.setHostAlias("other");
+  const switched = render();
+  assertEqual(calls.length, 2, "切换主机被旧主机的退避阻塞");
+  assertEqual(timers.size, 1, "切换主机没清掉旧主机退避（只剩新请求的超时）");
+  assertEqual(switched.panel.snapshot, null, "切换主机没清空旧快照");
+  assertEqual(switched.panel.remoteIssue, null, "切换主机没清空旧提示");
+  advance(60000);
+  assertEqual(calls.length, 2, "退避中的旧主机切走后仍发请求");
+  assert(!calls[1].opts.signal.aborted, "首次尝试和回退都慢时，新主机的请求提前超时");
+  calls[1].resolve({ ok: false, status: 400, json: async () => ({ ok: false, reason: "未知 SSH Host 别名。" }) });
+  await settle();
+  for (const minimal of [false, true]) {
+    const html = renderedPollingPanel(render().panel, minimal);
+    includes(html, "未知 SSH Host 别名。", "没有展示 400 的明确原因");
+    assert(!html.includes("连不上宿主路由"), "把远程别名失效误报为宿主不可达");
+  }
+});
+item("远程首帧：无数据只报原因和重试；切主机立刻取数，给回退留时并展示未知别名错误", () => {
+  if (noSampleError) throw noSampleError;
   return true;
 });
 
