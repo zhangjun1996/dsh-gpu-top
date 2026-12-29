@@ -3,7 +3,7 @@
 // 顺序调用 lib/index.js 注册的路由，逐项断言并打印 PASS/FAIL；任一失败退出码 1。
 import { Readable } from 'node:stream'
 import { readFile } from 'node:fs/promises'
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync, chmodSync, rmSync, existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import * as nodeOs from 'node:os'
@@ -421,6 +421,65 @@ function auditSnapshot(payload) {
   return problems
 }
 
+// 仿 OpenSSH 拼接参数，真正运行固定系统脚本；只替换主机名、CPU 计数和外部程序输出。
+async function checkRemoteSnapshot() {
+  if (process.platform === 'win32') return warn('SSH 脚本测试需要 POSIX shell')
+  const dir = fixtureDir()
+  mkdirSync(join(dir, '.ssh'))
+  writeFileSync(join(dir, '.ssh', 'config'), 'Host sample broken empty\n')
+  writeFileSync(join(dir, 'ssh'), String.raw`#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+target=$2
+shift 2
+case "$*" in
+  nvidia-smi\ --query-gpu=*) echo '0, GPU-A, 62, 5, 595, 23487, 24564, 43, N/A, 106.75, 450.00, 0, 2850, 3135, P2, Default' ;;
+  nvidia-smi\ --query-compute-apps=*)
+    if [ "$target" != empty ]; then
+      echo 'GPU-A, 101, /bin/train, 50'
+      echo 'GPU-A, 102, /bin/python, 500'
+    fi ;;
+  ps*) [ "$target" != broken ] && echo '102 alice 98 1024 python run.py' ;;
+  *) export target
+     /bin/sh -c 'hostname() { echo gpu-node; }
+       head() {
+         [ "$3" = /proc/stat ] && [ "$target" != broken ] || return 1
+         if [ -z "$seen" ]; then echo "cpu  100 0 50 200 10 0 0 0 0 0"; seen=1
+         else echo "cpu  120 0 55 270 15 0 0 0 10 0"; fi
+       }
+     '"$*" ;;
+esac
+`, { mode: 0o700 })
+  const { HOME, PATH } = process.env
+  try {
+    process.env.HOME = dir
+    process.env.PATH = `${dir}:${PATH}`
+    const get = async (host, showProcesses = true) => {
+      const h = makeHarness({ showProcesses, maxProcesses: 1, allowKill: true })
+      const res = await h.call(REMOTE_SNAPSHOT_PATH, { method: 'GET', url: `${REMOTE_SNAPSHOT_PATH}?host=${host}` })
+      return JSON.parse(res.body)
+    }
+    const first = await get('sample')
+    check('0.5 SSH 首帧读到主机名，CPU 忙 25、空闲和等待 75，guest 不重复算',
+      first.system?.hostname === 'gpu-node' && first.system.cpuPct === 25)
+    const gpu = first.gpus?.[0]
+    check('0.6 SSH GPU 利用率与显存利用率分开，按显存排序截断，保留进程设置且禁用结束',
+      first.ok && gpu?.utilPct === 62 && gpu.memUtilPct === 5 && gpu.processes.length === 1 &&
+      gpu.processes[0].pid === 102 && gpu.processes[0].user === 'alice' && first.config.showProcesses === true &&
+      first.config.maxProcesses === 1 && first.config.allowKill === false)
+    const broken = await get('broken')
+    check('0.7 CPU 和 ps 读取失败时，GPU 与进程仍保留', broken.system?.cpuPct === null &&
+      broken.gpus[0].utilPct === 62 && broken.gpus[0].processes[0]?.pid === 102 && broken.gpus[0].processes[0].user === null)
+    const empty = await get('empty')
+    const off = await get('sample', false)
+    check('0.8 无进程与关闭采集的配置不同', empty.config?.showProcesses === true && empty.gpus[0].processes.length === 0 &&
+      off.config?.showProcesses === false && off.gpus[0].processes.length === 0)
+  } finally {
+    if (HOME === undefined) delete process.env.HOME
+    else process.env.HOME = HOME
+    process.env.PATH = PATH
+  }
+}
+
 async function main() {
   // 硬保险：全程接管 process.kill，任何一次真的发信号都会被记录；受保护的 pid
   // 一旦被尝试 kill 就直接拦下抛错。这样即使安全闸门失效也不会误杀真实进程。
@@ -473,6 +532,7 @@ async function main() {
     unknownRemote.statusCode === 400 && JSON.parse(unknownRemote.body).ok !== true,
     `status=${String(unknownRemote.statusCode)} reason=${String(JSON.parse(unknownRemote.body).reason)}`)
 
+  await checkRemoteSnapshot()
   // ---- 1. GET snapshot 基本可用性 ---------------------------------------
   const first = await h.call(SNAPSHOT_PATH, { method: 'GET' })
   const firstBody = JSON.parse(first.body)
@@ -856,7 +916,7 @@ async function main() {
   const staticScan = {
     "'/proc 之类的路径字面量（只允许远程固定只读脚本）": [0, countMatches(libText, /['"`]\/proc/g)],
     'readProc 注入点': [0, countMatches(libText, /readProc/g)],
-    '/proc 字样（含注释；只来自远程 uptime/meminfo 固定脚本）': [3, countMatches(libText, /\/proc/g)],
+    '/proc 字样（只来自远程 uptime/meminfo/stat 固定脚本）': [5, countMatches(libText, /\/proc/g)],
     'node:fs 导入（只此一处，给登录名单用）': [1, countMatches(libText, /node:fs/g)],
     'readFileSync( 调用': [2, countMatches(libText, /readFileSync\(/g)],
     'statSync( 调用': [1, countMatches(libText, /statSync\(/g)],
