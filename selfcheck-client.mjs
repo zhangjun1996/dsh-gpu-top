@@ -185,8 +185,9 @@ function makeMiniReact() {
   };
 }
 
-const usingMiniReact = reactImpl == null;
+const usingMiniReact = !reactImpl || !reactDomServer?.renderToStaticMarkup;
 const injectedReact = usingMiniReact ? makeMiniReact() : reactImpl;
+const renderElement = element => usingMiniReact ? miniRender(element) : reactDomServer.renderToStaticMarkup(element);
 console.log(
   "  react: " +
     (usingMiniReact
@@ -801,16 +802,17 @@ item("renderToStaticMarkup(GpuPanel) 全量断言（真实 React）", () => {
   return true;
 });
 item("MINI 渲染 GpuPanel 结构断言（自带渲染器，非 React）", () => {
-  const markup = renderAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI");
-  return usingMiniReact ? true : SKIP;
+  if (!usingMiniReact) return SKIP;
+  renderAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI");
+  return true;
 });
-item("MINI 渲染 GpuTabBody 控制条（自带渲染器）", () => {
+item("渲染 GpuTabBody 控制条", () => {
   const info = {
     tab: { id: "t1", kind: "gpu-top", visible: false, signal: new AbortController().signal, actions: {}, navigation: { address: "", params: undefined, revision: 0 } },
     panel: { id: "p1", isFloating: false },
     sidebar: { expanded: true, fullscreen: false }
   };
-  const markup = miniRender(
+  const markup = renderElement(
     injectedReact.createElement(internals.GpuTabBody, {
       useTabInfo: () => info,
       ctx: { locale: { getSnapshot: () => ({ active: "zh-CN" }) }, on: () => () => {} }
@@ -822,7 +824,7 @@ item("MINI 渲染 GpuTabBody 控制条（自带渲染器）", () => {
   includes(markup, t("driver"), "MINI 控制条：驱动信息");
   assertEqual(countOf(markup, "<select"), 3, "MINI 控制条：排序、刷新间隔和主机三个下拉");
   assert(markup.includes("value=\"500\"") && markup.includes("value=\"10000\""), "MINI 控制条：刷新间隔选项");
-  return usingMiniReact ? true : SKIP;
+  return true;
 });
 item("样式只用 --dsw-*/--ds-* 变量且都带静态兜底色", () => {
   const src = readFileSync(clientPath, "utf8");
@@ -2220,6 +2222,7 @@ function makeHooksReact() {
 const hooksReact = makeHooksReact();
 let hooksInternals = null;
 let hooksFetchCount = 0;
+let hooksFetch;
 item("第二份装载：用自带 hooks 运行时再实例化一个 client.js（供包装组件断言）", () => {
   const src = readFileSync(clientPath, "utf8");
   let def = null;
@@ -2234,8 +2237,9 @@ item("第二份装载：用自带 hooks 运行时再实例化一个 client.js（
     windowShim,
     fakeDocument,
     fakeLocalStorage,
-    () => {
+    (...args) => {
       hooksFetchCount++;
+      if (hooksFetch) return hooksFetch(...args);
       return new Promise(() => {}); // 永挂起：只数次数，不推进后续逻辑
     }
   );
@@ -2353,6 +2357,77 @@ item("底栏包装→GpuTabBody：hidden 不轮询；visible 立即一发+排一
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
   }
+});
+
+const remoteSample = {
+  ok: true, backend: "ssh+nvidia-smi", host: "5995wx", ts: 100,
+  config: { showProcesses: false, maxProcesses: 0, allowKill: false }, // 0.9.2 实际下发的上限
+  gpus: [{ index: 0, name: "GPU 0", utilPct: 83, processes: [{ pid: 123456, name: "train", user: "tester", memMiB: 128 }] }]
+};
+const remoteMarkup = (sample, minimal, showProcesses = true) => {
+  const props = { ...panelProps, snapshot: sample, prefs: { ...panelProps.prefs, minimal, showProcesses } };
+  return renderElement(injectedReact.createElement(internals.GpuPanel, props));
+};
+item("换主机后区分暂停、首次失败重试和正常读取", () => {
+  for (const [paused, failures, key] of [[true, 1, "pausedEmpty"], [false, 1, "retrying"], [false, 0, "loading"]]) {
+    const markup = renderElement(injectedReact.createElement(internals.GpuPanel, { snapshot: null, prefs: { paused }, failures, t: k => k }));
+    includes(markup, `>${key}<`, "首帧提示错误");
+  }
+  return true;
+});
+item("旧远程快照虽报上限零，非空进程仍可见", () => {
+  const markup = remoteMarkup(remoteSample, false);
+  includes(markup, ">123456<", "旧远程进程被裁空");
+  includes(markup, ">tester<", "远程用户名丢失");
+  assertEqual(killButtons(markup).length, 0, "旧远程出现结束按钮");
+  return true;
+});
+item("远程精简保留使用率和勾选的进程；即使误传可结束也只读", () => {
+  const sample = { ...remoteSample, config: { maxProcesses: 30, showProcesses: true, allowKill: true } };
+  for (const minimal of [false, true]) {
+    const markup = remoteMarkup(sample, minimal);
+    includes(markup, ">83%<", "远程使用率丢失");
+    includes(markup, ">123456<", "远程进程丢失");
+    assertEqual(killButtons(markup).length, 0, "远程出现结束按钮");
+    assert(!remoteMarkup(sample, minimal, false).includes(">123456<"), "关闭进程表仍有进程");
+  }
+  return true;
+});
+
+// 让本机取数一直未完成，切换远程应立即请求，不等旧轮询结束。
+const switchError = await (async () => {
+  const slots = {}, calls = [];
+  const render = () => {
+    hooksReact.__begin(slots);
+    const el = hooksInternals.GpuTabBody({ ctx: bottomCtx, sessionId: "switch", useTabInfo: () => ({ tab: { visible: true } }) });
+    hooksReact.__commit();
+    return el.props.children;
+  };
+  hooksFetch = (url, opts) => new Promise(resolve => calls.push({ url, opts, resolve }));
+  try {
+    render()[0].props.setHostAlias("5995wx");
+    render();
+    assertEqual(calls.length, 2, "切换远程后被本机取数阻塞");
+    assert(calls[0].opts.signal.aborted, "本机取数未取消");
+    includes(calls[1].url, "/proxy/3080/dsh-gpu-top/remote-snapshot?host=5995wx", "远程地址不对");
+    calls[1].resolve({ ok: true, json: async () => remoteSample });
+    await new Promise(resolve => setImmediate(resolve));
+    calls[0].resolve({ ok: true, json: async () => snapshot });
+    await new Promise(resolve => setImmediate(resolve));
+    const panel = render().at(-1).props;
+    includes(remoteMarkup(panel.snapshot, true), ">83%<", "旧请求覆盖了远程使用率");
+    void panel.onKillRequest(123456, "term");
+    assertEqual(calls.length, 2, "远程 PID 被发往本机结束接口");
+  } catch (error) { return error; }
+  finally {
+    hooksReact.__unmount(slots);
+    hooksFetch = null;
+    fakeLocalStorage.removeItem("dsh-gpu-top:host:switch");
+  }
+})();
+item("切换远程不受本机取数阻塞，迟到结果不覆盖，结束请求被拦截", () => {
+  if (switchError) throw switchError;
+  return true;
 });
 
 // ------------------------------ 自检自身防复发：定义了却从不调用的检查函数（假绿的根源）
@@ -2632,7 +2707,7 @@ item("中英字典 key 对齐", () => {
   return true;
 });
 item("英文 locale 下 GpuPanel 走英文文案", () => {
-  const markup = miniRender(injectedReact.createElement(internals.GpuPanel, { ...panelProps, t: makeT("en") }));
+  const markup = renderElement(injectedReact.createElement(internals.GpuPanel, { ...panelProps, t: makeT("en") }));
   includes(markup, enT.colKill, "英文表头");
   includes(markup, enT.kill, "英文结束按钮");
   return true;
