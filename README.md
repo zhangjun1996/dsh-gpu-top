@@ -28,7 +28,7 @@ explains why instead of erroring.
   pop open again in that conversation. The first-open record is per conversation, and turning the checkbox off
   stops automatic opening for new conversations.
 - **SSH hosts**: the host selector reads `Host` aliases from the host machine's `~/.ssh/config` (wildcards are
-  ignored), such as `gpu-a` and `gpu-b`. Selecting an alias reuses its configured `IdentityFile` and runs only
+  ignored), and GitHub/GitLab/Bitbucket/Codeberg/Gitee hosting aliases are excluded. Selecting an alias reuses its configured `IdentityFile` and runs only
   fixed read-only commands for remote GPU, hostname, CPU-core count, memory and uptime data. Private-key contents
   are never shown or returned, and remote process killing is disabled. Connection failures, unknown aliases and
   missing `nvidia-smi` are reported in the panel; local monitoring remains available.

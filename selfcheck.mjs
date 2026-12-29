@@ -453,7 +453,7 @@ async function main() {
     [...h.routes.keys()].join(', ')
   )
   check('0.2a SSH Host 解析只保留明确别名，过滤通配符和 HostName 行',
-    JSON.stringify(parseSshHostAliases('Host *\n  HostName bad\nHost gpu-a gpu-b\nHost gpu-a\nHost !skip\nHost gpu-*\n')) === '["gpu-a","gpu-b"]',
+    JSON.stringify(parseSshHostAliases('Host *\n  HostName bad\nHost gpu-a gpu-b github.com gitlab.com\nHost gpu-a\nHost !skip\nHost gpu-*\n')) === '["gpu-a","gpu-b"]',
     JSON.stringify(parseSshHostAliases('Host *\nHost gpu-a gpu-b\nHost gpu-a\nHost !skip\nHost gpu-*\n')))
   // 没有 web 层的 profile：inject 的回调不会被调用，插件必须安静装载。
   let headlessErr = null
