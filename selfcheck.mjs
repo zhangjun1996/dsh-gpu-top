@@ -421,44 +421,59 @@ function auditSnapshot(payload) {
   return problems
 }
 
-// 仿 OpenSSH 拼接参数，真正运行固定系统脚本；只替换主机名、CPU 计数和外部程序输出。
+// 模拟 SSH 逐帧响应，覆盖真实路由、子进程、解析与缓存。固定脚本另由 selfcheck-script.mjs 执行。
 async function checkRemoteSnapshot() {
   if (process.platform === 'win32') return warn('SSH 脚本测试需要 POSIX shell')
   const dir = fixtureDir()
   mkdirSync(join(dir, '.ssh'))
-  writeFileSync(join(dir, '.ssh', 'config'), 'Host sample broken empty\n')
+  const configPath = join(dir, '.ssh', 'config')
+  writeFileSync(configPath, 'Host sample broken empty missing fallback # ignored\r\n')
   writeFileSync(join(dir, 'ssh'), String.raw`#!/bin/sh
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 target=$2
-shift 2
-case "$*" in
-  nvidia-smi\ --query-gpu=*) echo '0, GPU-A, 62, 5, 595, 23487, 24564, 43, N/A, 106.75, 450.00, 0, 2850, 3135, P2, Default' ;;
-  nvidia-smi\ --query-compute-apps=*)
+echo "$target" >> "$HOME/starts"
+if [ "$target" = fallback ]; then
+  case "$3" in printf*) ;; *) exit 0 ;; esac
+fi
+while [ "$target" = fallback ] || read -r request; do
+  echo __DSH_GPU__
+  echo '0, GPU-A, 62, 5, 595, 23487, 24564, 43, N/A, 106.75, 450.00, 0, 2850, 3135, P2, Default'
+  if [ "$target" = missing ]; then echo __DSH_APPS_ERROR__; else
+    echo __DSH_APPS__
     if [ "$target" != empty ]; then
       echo 'GPU-A, 101, /bin/train, 50'
       echo 'GPU-A, 102, /bin/python, 500'
-    fi ;;
-  ps*) [ "$target" != broken ] && echo '102 alice 98 1024 python run.py' ;;
-  *) export target
-     /bin/sh -c 'hostname() { echo gpu-node; }
-       head() {
-         [ "$3" = /proc/stat ] && [ "$target" != broken ] || return 1
-         if [ -z "$seen" ]; then echo "cpu  100 0 50 200 10 0 0 0 0 0"; seen=1
-         else echo "cpu  120 0 55 270 15 0 0 0 10 0"; fi
-       }
-     '"$*" ;;
-esac
+    fi
+  fi
+  echo __DSH_PS__
+  [ "$target" = broken ] || echo '102 alice 98 1024 python run.py'
+  echo __DSH_SYSTEM__
+  printf 'host\tgpu-node\nusers-ok\t4\n'
+  if [ "$target" != broken ]; then
+    echo 'cpu  100 0 50 200 10 0 0 0 0 0'
+    echo 'cpu  120 0 55 270 15 0 0 0 10 0'
+  fi
+  printf '__DSH_NAMES__\n0, Example GPU\n__DSH_VERSION__\nKMD version : 999.99\nCUDA Version : 13.0\n__DSH_END__\n'
+  [ "$target" != fallback ] || exit 0
+done
 `, { mode: 0o700 })
   const { HOME, PATH } = process.env
+  const instances = new Map()
   try {
     process.env.HOME = dir
     process.env.PATH = `${dir}:${PATH}`
     const get = async (host, showProcesses = true) => {
-      const h = makeHarness({ showProcesses, maxProcesses: 1, allowKill: true })
+      if (!instances.has(showProcesses)) instances.set(showProcesses, makeHarness({ showProcesses, maxProcesses: 1, allowKill: true }))
+      const h = instances.get(showProcesses)
       const res = await h.call(REMOTE_SNAPSHOT_PATH, { method: 'GET', url: `${REMOTE_SNAPSHOT_PATH}?host=${host}` })
       return JSON.parse(res.body)
     }
-    const first = await get('sample')
+    const concurrent = await Promise.all(Array.from({ length: 10 }, () => get('sample')))
+    const first = concurrent[0]
+    const starts = async () => (await readFile(join(dir, 'starts'), 'utf8')).trim().split('\n')
+    check('0.4a 十个请求共用首帧与一条连接', concurrent.every(r => r.ok && r.ts === first.ts) && (await starts()).length === 1)
+    check('0.4b 注释里的单词不能作为连接目标', !(await get('ignored')).ok && (await starts()).length === 1)
+    check('0.4c 解析型号、版本和登录信息实际采样时间', first.gpus?.[0]?.name === 'Example GPU' && first.driver === '999.99' && first.cuda === '13.0' && first.ts - first.system.usersAtMs >= 4000)
     check('0.5 SSH 首帧读到主机名，CPU 忙 25、空闲和等待 75，guest 不重复算',
       first.system?.hostname === 'gpu-node' && first.system.cpuPct === 25)
     const gpu = first.gpus?.[0]
@@ -473,7 +488,16 @@ esac
     const off = await get('sample', false)
     check('0.8 无进程与关闭采集的配置不同', empty.config?.showProcesses === true && empty.gpus[0].processes.length === 0 &&
       off.config?.showProcesses === false && off.gpus[0].processes.length === 0)
+    const missing = await get('missing')
+    check('0.8a 查询失败不冒充没有进程', missing.ok && missing.processesUnavailable && !empty.processesUnavailable)
+    check('0.8b 不接受标准输入时使用合并单次命令', (await get('fallback')).ok)
+    const count = (await starts()).length
+    writeFileSync(configPath, 'Host replacement\n')
+    check('0.8c 删掉别名立即拒绝，新增别名可用', !(await get('sample')).ok && (await get('replacement')).ok && (await starts()).length === count + 1)
+    writeFileSync(configPath, 'Host sample\n')
+    check('0.8d 恢复别名不复用旧连接和数据', (await get('sample')).ok && (await starts()).length === count + 2)
   } finally {
+    for (const h of instances.values()) for (const dispose of h.disposers) dispose()
     if (HOME === undefined) delete process.env.HOME
     else process.env.HOME = HOME
     process.env.PATH = PATH
@@ -916,10 +940,10 @@ async function main() {
   const staticScan = {
     "'/proc 之类的路径字面量（只允许远程固定只读脚本）": [0, countMatches(libText, /['"`]\/proc/g)],
     'readProc 注入点': [0, countMatches(libText, /readProc/g)],
-    '/proc 字样（只来自远程 uptime/meminfo/stat 固定脚本）': [5, countMatches(libText, /\/proc/g)],
+    '/proc 字样（远程脚本已独立）': [0, countMatches(libText, /\/proc/g)],
     'node:fs 导入（只此一处，给登录名单用）': [1, countMatches(libText, /node:fs/g)],
     'readFileSync( 调用': [2, countMatches(libText, /readFileSync\(/g)],
-    'statSync( 调用': [1, countMatches(libText, /statSync\(/g)],
+    'statSync( 调用（登录名单与 SSH 配置）': [2, countMatches(libText, /statSync\(/g)],
     'openSync / 任何写盘接口': [0, countMatches(libText, /openSync|writeFileSync|appendFileSync|writeFile\(|unlinkSync|rmSync|mkdirSync|createWriteStream|createReadStream/g)],
     'spawn / execSync / execa / fork（登录名单不起子进程）': [0, countMatches(libText, /\bspawn\b|execSync|execa|\bfork\s*\(/g)],
     'child_process 导入': [1, countMatches(libText, /node:child_process/g)],
