@@ -241,12 +241,20 @@ item("exports.name === \"dsh-gpu-top\"", () => {
   assertEqual(exportsObj.name, "dsh-gpu-top");
   return true;
 });
-item("exports.inject 含 slots / sidebarRightTabs / locale", () => {
+item("exports.inject 含 slots / sidebarRightTabs / sidebarRight / locale", () => {
   const inject = exportsObj && exportsObj.inject;
   assert(Array.isArray(inject), "inject 不是数组");
-  for (const want of ["slots", "sidebarRightTabs", "locale"]) includes(JSON.stringify(inject), '"' + want + '"', "inject 缺 " + want);
+  for (const want of ["slots", "sidebarRightTabs", "sidebarRight", "locale"]) includes(JSON.stringify(inject), '"' + want + '"', "inject 缺 " + want);
   // 反向：better-sidebar 走可选 ctx.inject，不许混进硬依赖清单（没装它的宿主会起不来）
   assert(inject.indexOf("betterSidebar") < 0, "exports.inject 里出现了可选依赖 betterSidebar");
+  return true;
+});
+item("每会话自动打开接线：用 mounted + openTabIn，slot inject 接收 sessionId", () => {
+  const src = readFileSync(clientPath, "utf8");
+  assert(src.includes("ctx.sidebarRight.mounted.subscribe"), "缺 sidebarRight.mounted 订阅");
+  assert(src.includes("ctx.sidebarRight.openTabIn(sessionId, NS)"), "缺按 sessionId 打开页签");
+  assert(src.includes("inject: (sessionId) => ({ ctx, sessionId"), "slot inject 没把 sessionId 传入组件");
+  assert(src.includes('NS + ":auto-open"'), "缺自动打开开关存储键");
   return true;
 });
 item("exports.apply 是函数", () => {
@@ -315,6 +323,7 @@ function makeFakeCtx(activeLocale, options) {
         return () => {};
       }
     },
+    ...(providers && providers.sidebarRight ? { sidebarRight: providers.sidebarRight } : {}),
     locale: {
       getSnapshot: () => ({ active: activeLocale, locales: [{ id: activeLocale, label: activeLocale }], revision: 1 })
     },
@@ -356,6 +365,43 @@ item("页签定义：id / kind / priority / keepMounted", () => {
   assertEqual(typeof def.title, "function", "title 应为 thunk");
   assertEqual(def.title(), "GPU 监控", "中文 locale 下的 title");
   return true;
+});
+item("每个对话第一次自动打开：同一 session 只开一次，切到新 session 再开，关闭总开关后不再开", () => {
+  const oldOpen = fakeLocalStorage.getItem("dsh-gpu-top:auto-open");
+  const oldDone = fakeLocalStorage.getItem("dsh-gpu-top:opened-sessions");
+  let localCtx = null;
+  try {
+    fakeLocalStorage.setItem("dsh-gpu-top:auto-open", "true");
+    fakeLocalStorage.removeItem("dsh-gpu-top:opened-sessions");
+    let current = "session-a";
+    let listener = null;
+    const opened = [];
+    const sidebarRight = {
+      mounted: {
+        getSnapshot: () => current,
+        subscribe(fn) { listener = fn; return () => { listener = null; }; }
+      },
+      openTabIn(sessionId, kind) { opened.push([sessionId, kind]); }
+    };
+    localCtx = makeFakeCtx("zh-CN", { providers: { sidebarRight } });
+    exportsObj.apply(localCtx.ctx);
+    listener?.();
+    listener?.();
+    current = "session-b";
+    listener?.();
+    assertEqual(JSON.stringify(opened), JSON.stringify([["session-a", "dsh-gpu-top"], ["session-b", "dsh-gpu-top"]]), "重复打开或 session 没隔离");
+    fakeLocalStorage.setItem("dsh-gpu-top:auto-open", "false");
+    current = "session-c";
+    listener?.();
+    assertEqual(opened.length, 2, "关闭开关后仍自动打开");
+    return true;
+  } finally {
+    for (const effect of localCtx?.effects ?? []) {
+      try { if (typeof effect.disposer === "function") effect.disposer(); } catch (error) { /* 自检清理不影响结果 */ }
+    }
+    if (oldOpen == null) fakeLocalStorage.removeItem("dsh-gpu-top:auto-open"); else fakeLocalStorage.setItem("dsh-gpu-top:auto-open", oldOpen);
+    if (oldDone == null) fakeLocalStorage.removeItem("dsh-gpu-top:opened-sessions"); else fakeLocalStorage.setItem("dsh-gpu-top:opened-sessions", oldDone);
+  }
 });
 item("guide[0]：order 40 / title 非空 / icon 是函数", () => {
   const def = fake.types[0];
@@ -774,7 +820,7 @@ item("MINI 渲染 GpuTabBody 控制条（自带渲染器）", () => {
   includes(markup, t("title"), "MINI 控制条：标题");
   includes(markup, t("pause"), "MINI 控制条：暂停按钮");
   includes(markup, t("driver"), "MINI 控制条：驱动信息");
-  assertEqual(countOf(markup, "<select"), 2, "MINI 控制条：两个下拉");
+  assertEqual(countOf(markup, "<select"), 3, "MINI 控制条：排序、刷新间隔和主机三个下拉");
   assert(markup.includes("value=\"500\"") && markup.includes("value=\"10000\""), "MINI 控制条：刷新间隔选项");
   return usingMiniReact ? true : SKIP;
 });
@@ -1791,17 +1837,17 @@ function minimalRenderAssertions(render, label) {
   assert(!barLean.includes("580.126.09"), label + "：精简顶栏仍显示驱动版本");
   assert(!barLean.includes("CUDA 13.0"), label + "：精简顶栏仍显示 CUDA 版本");
   assert(!barLean.includes(t("lastSample")), label + "：精简顶栏仍显示最后采样");
-  // 开关排完整：暂停 + 两个下拉 + 两个复选框（进程表、精简），两种模式都能点到（窄面板靠 flex-wrap 换行）
+  // 开关排完整：暂停 + 三个下拉 + 三个复选框（进程表、精简、默认自动打开）。
   for (const bar of [barDetail, barLean]) {
-    assertEqual(countOf(bar, "<select"), 2, label + "：顶栏下拉个数变了");
-    assertEqual(countOf(bar, 'type="checkbox"'), 2, label + "：顶栏复选框个数（进程表 + 精简）");
+    assertEqual(countOf(bar, "<select"), 3, label + "：顶栏下拉个数变了");
+    assertEqual(countOf(bar, 'type="checkbox"'), 3, label + "：顶栏复选框个数（进程表 + 精简 + 默认自动打开）");
     includes(bar, t("pause"), label + "：顶栏缺暂停按钮");
     includes(bar, t("showProcesses"), label + "：顶栏缺进程表开关");
     includes(bar, t("minimal"), label + "：顶栏缺「精简」开关");
   }
   // 精简复选框状态：true → 第二个 checkbox 带 checked；false → 不带（checked 属性顺序不敏感，只看标签内）
   const inputsOf = (m) => String(m).match(/<input[^>]*type="checkbox"[^>]*/g) || [];
-  assertEqual(inputsOf(barLean).length, 2, label + "：顶栏 input 标签解析个数");
+    assertEqual(inputsOf(barLean).length, 3, label + "：顶栏 input 标签解析个数");
   assert(/checked/.test(inputsOf(barLean)[1]), label + "：精简打开时精简复选框没勾上");
   assert(!/checked/.test(inputsOf(barDetail)[1]), label + "：精简关闭时精简复选框不该带 checked");
   const barPaused = barOf({ ...basePrefs, paused: true, minimal: true });
@@ -1915,8 +1961,8 @@ function minimalTwoMountsAssertions(render, label) {
     includes(bottomMarkup, t("driver"), label + "：底栏那份被页签的精简带跑了（驱动小字没了）");
     includes(bottomMarkup, t("lastSample"), label + "：底栏那份缺最后采样（不该被精简）");
     const inputsOf = (m) => String(m).match(/<input[^>]*type="checkbox"[^>]*/g) || [];
-    assertEqual(inputsOf(tabMarkup).length, 2, label + "：页签挂载顶栏复选框个数");
-    assertEqual(inputsOf(bottomMarkup).length, 2, label + "：底栏挂载顶栏复选框个数");
+    assertEqual(inputsOf(tabMarkup).length, 3, label + "：页签挂载顶栏复选框个数");
+    assertEqual(inputsOf(bottomMarkup).length, 3, label + "：底栏挂载顶栏复选框个数");
     assert(/checked/.test(inputsOf(tabMarkup)[1]), label + "：页签的精简复选框没勾上（存储 true 没读进来）");
     assert(!/checked/.test(inputsOf(bottomMarkup)[1]), label + "：底栏的精简复选框不该勾上（读了页签那份？）");
     return true;

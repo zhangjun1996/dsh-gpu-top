@@ -7,10 +7,12 @@ import { mkdtempSync, writeFileSync, chmodSync, rmSync, existsSync } from 'node:
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import * as nodeOs from 'node:os'
-import { apply, collectLoginUsers } from './lib/index.js'
+import { apply, collectLoginUsers, parseSshHostAliases } from './lib/index.js'
 
 const SNAPSHOT_PATH = '/dsh-gpu-top/snapshot'
 const KILL_PATH = '/dsh-gpu-top/kill'
+const HOSTS_PATH = '/dsh-gpu-top/hosts'
+const REMOTE_SNAPSHOT_PATH = '/dsh-gpu-top/remote-snapshot'
 
 let failed = 0
 let passed = 0
@@ -442,11 +444,17 @@ async function main() {
   )
   const snapRoute = h.routes.get(SNAPSHOT_PATH)
   const killRoute = h.routes.get(KILL_PATH)
+  const hostsRoute = h.routes.get(HOSTS_PATH)
+  const remoteRoute = h.routes.get(REMOTE_SNAPSHOT_PATH)
   check(
-    '0.2 两条 exact 路由都注册上了',
-    snapRoute?.kind === 'exact' && killRoute?.kind === 'exact',
+    '0.2 四条 exact 路由都注册上了',
+    snapRoute?.kind === 'exact' && killRoute?.kind === 'exact' && hostsRoute?.kind === 'exact' && remoteRoute?.kind === 'exact'
+      && [snapRoute, killRoute, hostsRoute, remoteRoute].every(route => route?.auth === 'required'),
     [...h.routes.keys()].join(', ')
   )
+  check('0.2a SSH Host 解析只保留明确别名，过滤通配符和 HostName 行',
+    JSON.stringify(parseSshHostAliases('Host *\n  HostName bad\nHost gpu-a gpu-b\nHost gpu-a\nHost !skip\nHost gpu-*\n')) === '["gpu-a","gpu-b"]',
+    JSON.stringify(parseSshHostAliases('Host *\nHost gpu-a gpu-b\nHost gpu-a\nHost !skip\nHost gpu-*\n')))
   // 没有 web 层的 profile：inject 的回调不会被调用，插件必须安静装载。
   let headlessErr = null
   let headless = null
@@ -460,6 +468,10 @@ async function main() {
       && (headless.returnValue === undefined || typeof headless.returnValue === 'function')
       && headless.routes.size === 0,
     headlessErr === null ? `注册路由数 ${String(headless.routes.size)}` : String(headlessErr?.message ?? headlessErr))
+  const unknownRemote = await h.call(REMOTE_SNAPSHOT_PATH, { method: 'GET', url: `${REMOTE_SNAPSHOT_PATH}?host=not-configured` })
+  check('0.4 未配置的 SSH Host 直接 400，不能执行远程命令',
+    unknownRemote.statusCode === 400 && JSON.parse(unknownRemote.body).ok !== true,
+    `status=${String(unknownRemote.statusCode)} reason=${String(JSON.parse(unknownRemote.body).reason)}`)
 
   // ---- 1. GET snapshot 基本可用性 ---------------------------------------
   const first = await h.call(SNAPSHOT_PATH, { method: 'GET' })
@@ -842,11 +854,11 @@ async function main() {
   const libText = await readFile(new URL('./lib/index.js', import.meta.url), 'utf8')
   /** 每项是 [期望处数, 实际处数]。 */
   const staticScan = {
-    "'/proc 之类的路径字面量": [0, countMatches(libText, /['"`]\/proc/g)],
+    "'/proc 之类的路径字面量（只允许远程固定只读脚本）": [0, countMatches(libText, /['"`]\/proc/g)],
     'readProc 注入点': [0, countMatches(libText, /readProc/g)],
-    '/proc 字样（含注释）': [0, countMatches(libText, /\/proc/g)],
+    '/proc 字样（含注释；只来自远程 uptime/meminfo 固定脚本）': [3, countMatches(libText, /\/proc/g)],
     'node:fs 导入（只此一处，给登录名单用）': [1, countMatches(libText, /node:fs/g)],
-    'readFileSync( 调用': [1, countMatches(libText, /readFileSync\(/g)],
+    'readFileSync( 调用': [2, countMatches(libText, /readFileSync\(/g)],
     'statSync( 调用': [1, countMatches(libText, /statSync\(/g)],
     'openSync / 任何写盘接口': [0, countMatches(libText, /openSync|writeFileSync|appendFileSync|writeFile\(|unlinkSync|rmSync|mkdirSync|createWriteStream|createReadStream/g)],
     'spawn / execSync / execa / fork（登录名单不起子进程）': [0, countMatches(libText, /\bspawn\b|execSync|execa|\bfork\s*\(/g)],
@@ -862,7 +874,7 @@ async function main() {
   // 源码里出现的所有绝对路径字面量，只能是「两条路由 + 两个 utmp 候选路径 + /dev/ 前缀
   // + basename 切字符串用的斜杠」。加新路径必须显式加白名单，逼着人过一遍脑子。
   const pathLiterals = [...new Set((libText.match(/['"`]\/[A-Za-z0-9_./-]*['"`]/g) ?? []).map(text => text.slice(1, -1)))]
-  const allowedPaths = new Set(['/dsh-gpu-top/snapshot', '/dsh-gpu-top/kill', '/run/utmp', '/var/run/utmp', '/dev/', '/'])
+  const allowedPaths = new Set(['/dsh-gpu-top/snapshot', '/dsh-gpu-top/kill', '/dsh-gpu-top/hosts', '/dsh-gpu-top/remote-snapshot', '/run/utmp', '/var/run/utmp', '/dev/', '/'])
   const strayPaths = pathLiterals.filter(path => !allowedPaths.has(path))
   check('9.13c 反向：lib/index.js 里除「两条路由 + 两个 utmp 候选路径 + /dev/ 前缀」之外没有别的绝对路径字面量（运行期被注入的路径只影响登录名单那三格，见 12.12/12.13）',
     strayPaths.length === 0 && pathLiterals.length >= 6,

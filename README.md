@@ -7,8 +7,9 @@ plus the processes currently holding VRAM.
 GPU numbers come straight from `nvidia-smi` (with `ps` for the process owner and full command
 line); whole-machine numbers (CPU, memory, uptime, the account dsh runs as, and who is logged in)
 come from Node's built-in `node:os` plus, on Linux only, one read of the login-records file.
-No extra processes, no extra dependencies, and `nvitop` itself is not needed — the same code path
-covers Linux, macOS and Windows. When no NVIDIA driver or no `nvidia-smi` is present, the panel
+Local mode uses no extra processes, no extra dependencies, and does not need `nvitop` — the same code path
+covers Linux, macOS and Windows. Selecting an SSH host runs fixed read-only `ssh` commands through that host's
+config. When no NVIDIA driver or no `nvidia-smi` is present, the panel
 explains why instead of erroring.
 
 ## What the panel shows
@@ -22,6 +23,15 @@ explains why instead of erroring.
   (It lives in the CPU card's small print now.)
   This switch is stored **per surface**: one for the right-side tab, one for the bottom bar, so they
   remember independently; every other switch stays shared globally.
+- **Auto open**: the **Auto open for new conversations** checkbox is on by default. When it is on, the GPU
+  tab opens automatically the first time each conversation is entered; closing it manually does not make it
+  pop open again in that conversation. The first-open record is per conversation, and turning the checkbox off
+  stops automatic opening for new conversations.
+- **SSH hosts**: the host selector reads `Host` aliases from the host machine's `~/.ssh/config` (wildcards are
+  ignored), such as `gpu-a` and `gpu-b`. Selecting an alias reuses its configured `IdentityFile` and runs only
+  fixed read-only commands for remote GPU, hostname, CPU-core count, memory and uptime data. Private-key contents
+  are never shown or returned, and remote process killing is disabled. Connection failures, unknown aliases and
+  missing `nvidia-smi` are reported in the panel; local monitoring remains available.
 - **CPU and memory are cards too, wrapping in the same row as the GPU cards** (since 0.8.1 the layout
   is flexbox: each card starts at 200px, **320px when it carries a process table**, and the cards in a
   row grow to fill the remaining width — **no empty block left on the right**; a 433px-wide bottom bar
@@ -71,7 +81,7 @@ collection (700 ms host-side cache with single-flight).
 ## Install (pick exactly one)
 
 Supported dsh versions: `>=0.2.2-rc.5 <0.4.0-0` (declared in `package.json` under `engines.dsh`, so an
-incompatible runtime skips the bundle instead of half-running it). The login gate on the two routes
+incompatible runtime skips the bundle instead of half-running it). The login gate on all four routes
 follows the runtime: on 0.2.x the plugin calls `connection.requestRejection(req)` itself to check
 Host/Origin and the login session; **on 0.3.x that method no longer exists**, so the plugin registers
 the routes with `auth: "required"` and the platform performs the check (it defaults to `required`
@@ -154,11 +164,13 @@ under `dsh-gpu-top:prefs`.
 ## Routes
 
 - `GET /dsh-gpu-top/snapshot` — one snapshot (700 ms cache; failures return `ok:false` + reason, re-probed after 5 minutes)
-- `POST /dsh-gpu-top/kill` — `{pid, signal:"term"|"kill"}`; a pid is accepted only if it appears in the latest snapshot's process list
+- `POST /dsh-gpu-top/kill` — `{pid, signal:"term"|"kill"}`; a pid is accepted only if it appears in the latest local snapshot's process list
+- `GET /dsh-gpu-top/hosts` — allowed SSH `Host` aliases; private keys and raw config are never returned
+- `GET /dsh-gpu-top/remote-snapshot?host=<alias>` — read-only remote GPU and system state through an allowed alias; remote kill is disabled
 
 ### Access control (important)
 
-Both routes first pass DSH's own gate, `ctx.connection.requestRejection(req)` — the same one
+All four routes first pass DSH's own gate, `ctx.connection.requestRejection(req)` — the same one
 `dsh-better-sidebar` uses for `/sidebar/api/*` — which applies Host/Origin checks plus browser
 session authentication and answers 401/403 otherwise. This is not optional: on this machine Caddy
 reverse-proxies the public `:3080` listener straight to dsh web, so without the gate anyone could
@@ -221,7 +233,7 @@ win32 and darwin paths, a static rule that `/proc` literals must be absent, and 
 so only `user` goes null; 45 of them cover the login list — generated utmp fixtures for the field
 offsets, non-login record filtering, a ragged tail, `tv_sec = 0`, both time layouts, the 32-session cut,
 "empty file" vs "cannot read", the 5s cache reading the file once, plus a line-by-line cross-check
-against `who`); client half **62 checks** (11 marked SKIP because this machine has no
+against `who`); client half **64 checks** (11 marked SKIP because this machine has no
 react/react-dom — never faked). Both suites carry anti-fake-green rules: every `*Assertions` function
 must actually be called, and a commented-out call does not count.
 
