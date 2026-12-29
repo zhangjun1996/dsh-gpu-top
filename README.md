@@ -29,7 +29,7 @@ explains why instead of erroring.
   stops automatic opening for new conversations.
 - **SSH hosts**: the host selector reads `Host` aliases from the host machine's `~/.ssh/config` (wildcards are
   ignored), and GitHub/GitLab/Bitbucket/Codeberg/Gitee hosting aliases are excluded. Selecting an alias reuses its configured `IdentityFile` and runs only
-  fixed read-only commands for remote GPU, hostname, CPU-core count, memory and uptime data. Private-key contents
+  fixed read-only commands for remote GPU, hostname, CPU-core count, memory, uptime, logged-in users and GPU-process data. Private-key contents
   are never shown or returned, and remote process killing is disabled. Connection failures, unknown aliases and
   missing `nvidia-smi` are reported in the panel; local monitoring remains available.
 - **CPU and memory are cards too, wrapping in the same row as the GPU cards** (since 0.8.1 the layout

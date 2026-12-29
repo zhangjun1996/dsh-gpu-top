@@ -252,7 +252,7 @@ item("exports.inject 含 slots / sidebarRightTabs / sidebarRight / locale", () =
 item("每会话自动打开接线：用 mounted + openTabIn，slot inject 接收 sessionId", () => {
   const src = readFileSync(clientPath, "utf8");
   assert(src.includes("ctx.sidebarRight.mounted.subscribe"), "缺 sidebarRight.mounted 订阅");
-  assert(src.includes("ctx.sidebarRight.openTabIn(sessionId, NS)"), "缺按 sessionId 打开页签");
+  assert(src.includes('ctx.sidebarRight.openTabIn(sessionId, "gpu-top")'), "缺按 sessionId 打开页签");
   assert(src.includes("inject: (sessionId) => ({ ctx, sessionId"), "slot inject 没把 sessionId 传入组件");
   assert(src.includes('NS + ":auto-open"'), "缺自动打开开关存储键");
   return true;
@@ -389,7 +389,7 @@ item("每个对话第一次自动打开：同一 session 只开一次，切到�
     listener?.();
     current = "session-b";
     listener?.();
-    assertEqual(JSON.stringify(opened), JSON.stringify([["session-a", "dsh-gpu-top"], ["session-b", "dsh-gpu-top"]]), "重复打开或 session 没隔离");
+    assertEqual(JSON.stringify(opened), JSON.stringify([["session-a", "gpu-top"], ["session-b", "gpu-top"]]), "重复打开或 session 没隔离");
     fakeLocalStorage.setItem("dsh-gpu-top:auto-open", "false");
     current = "session-c";
     listener?.();
