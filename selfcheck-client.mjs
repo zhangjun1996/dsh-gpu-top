@@ -2926,11 +2926,149 @@ item("中英字典 key 对齐", () => {
   assert(Object.keys(zhT).length >= 30, "字典 key 太少：" + Object.keys(zhT).length);
   return true;
 });
+
+// ---- 状态点悬停说明（纯函数直测） ---------------------------------------
+// 实拍里控制面板左上角是红点，用户看不出为什么红（GPU#3 显存 23/23.99GB≈96%，已过显存阈值）。
+// 悬停文案必须点名「哪张卡、哪个指标、现在多少」，而且档位说法要和状态点颜色同源。
+item("statusTipOf：写清卡号、指标与当前值（中英对称、与状态点颜色同源）", () => {
+  const zhTip = makeT("zh");
+  const enTip = makeT("en");
+  const oneGpu = (patch) => [{
+    index: 3,
+    name: "NVIDIA GeForce RTX 4090",
+    utilPct: 5,
+    tempC: 60,
+    memUsedMiB: 23552,
+    memFreeMiB: 1012,
+    memTotalMiB: 24564,
+    processes: [],
+    ...patch
+  }];
+  const hotSnap = { ok: true, gpus: oneGpu({}) };
+  // 显存条目和卡上显示一字不差：23 / 23.99 GB（96%）。
+  // 这里故意整串钉死（不拿字典拼期望值）：拿字典拼等于两边一起变，改坏了也照样通过。
+  assertEqual(internals.statusTipOf(hotSnap, 0, zhTip), "异常：#3 显存 23 / 23.99 GB（96%）", "中文显存条目（整串）");
+  assertEqual(internals.statusTipOf(hotSnap, 0, enTip), "Over limit: #3 VRAM 23 / 23.99 GB (96%)", "英文显存条目（同一组数值，不中英各写一套）");
+  // 中英两边都得留下数值与百分比两个插坑，少填一个就把百分比弄丢了
+  for (const [lang, dict] of [["zh", zhT], ["en", enT]]) {
+    assert(String(dict.tipMemVal).includes("{gb}") && String(dict.tipMemVal).includes("{pct}"), lang + "：tipMemVal 少了 gb 或 pct 占位");
+    assert(String(dict.tipMore).includes("{n}"), lang + "：tipMore 少了 n 占位");
+  }
+  // 前缀与颜色同源：说「异常」时点真是红的，说「注意」时点真是黄的。
+  assertEqual(internals.statusOf(hotSnap, 0), "bad", "文案报异常但状态点不红");
+  const warmSnap = { ok: true, gpus: oneGpu({ utilPct: 70, tempC: 70, memUsedMiB: 18000, memFreeMiB: 6564 }) };
+  assertEqual(internals.statusOf(warmSnap, 0), "warn", "文案报注意但状态点不黄");
+  const warmTitle = internals.statusTipOf(warmSnap, 0, zhTip);
+  assertEqual(warmTitle, "注意：#3 GPU 70%、#3 温度 70℃", "中文注意条目（两条用顿号相连，卡号取 index）");
+  assertEqual(internals.statusTipOf(warmSnap, 0, enTip), "Near limit: #3 GPU 70%, #3 TEMP 70℃", "英文注意条目（用逗号分隔）");
+  assert(!warmTitle.includes(zhTip("mem")), "显存 73% 没越线也被写进文案：" + warmTitle);
+  // 文案不写阈值数字（避免把 tone() 的常量抄第二份），但档位要和 tone() 的边界对得上
+  assertEqual(internals.tone("mem", 89), "warm", "tone 边界变了，档位说法要同步");
+  assertEqual(internals.tone("mem", 90), "hot", "tone 边界变了，档位说法要同步");
+  // 全绿 / 没有卡 / 没有快照 / 取数失败 / 连续失败 / 采样过期，各有对应说法
+  assertEqual(
+    internals.statusTipOf({ ok: true, gpus: oneGpu({ utilPct: 10, tempC: 40, memUsedMiB: 1000, memFreeMiB: 23564 }) }, 0, zhTip),
+    zhTip("tipOk"),
+    "全绿时不该带前缀"
+  );
+  assertEqual(internals.statusTipOf({ ok: true, gpus: [] }, 0, zhTip), zhTip("noGpus"), "一张卡都没有却报全部正常");
+  assertEqual(internals.statusTipOf(null, 0, zhTip), zhTip("tipNoData"), "无快照（中文）");
+  assertEqual(internals.statusTipOf(null, 0, enTip), enT.tipNoData, "无快照（英文）");
+  assertEqual(internals.statusTipOf({ ok: false, reason: "boom" }, 0, zhTip), zhTip("failed", { reason: "boom" }), "取数失败没带后端原因");
+  assertEqual(internals.statusTipOf(hotSnap, 3, zhTip), zhTip("tipFetchFail"), "连续取数失败没说取数失败");
+  const staleTitle = internals.statusTipOf(hotSnap, 0, zhTip, true);
+  assert(staleTitle.startsWith("上次数据已过期 · "), "过期快照的悬停说明没先说过期：" + staleTitle);
+  assert(staleTitle.includes("23 / 23.99 GB"), "过期快照把指标明细弄丢了：" + staleTitle);
+  // 口径反查：功耗再高也不写进状态点文案——statusOf 不看功耗，写了会和点的颜色打架
+  assertEqual(
+    internals.statusTipOf({ ok: true, gpus: oneGpu({ utilPct: 10, tempC: 40, memUsedMiB: 1000, memFreeMiB: 23564, powerW: 500, powerLimitW: 100 }) }, 0, zhTip),
+    zhTip("tipOk"),
+    "功耗超阈值被写进了状态点文案"
+  );
+  // 条数封顶：只点出前 6 条，多出来的报个数（一长串塞进悬停框没法读）
+  const many = { ok: true, gpus: [0, 1, 2, 3, 4, 5, 6].map((i) => ({ index: i, utilPct: 90 + i, tempC: 30, memUsedMiB: 0, memTotalMiB: 24564 })) };
+  const capped = internals.statusTipOf(many, 0, zhTip);
+  assertEqual(
+    capped,
+    "异常：#0 GPU 90%、#1 GPU 91%、#2 GPU 92%、#3 GPU 93%、#4 GPU 94%、#5 GPU 95%、…另有 1 项",
+    "封顶后整串（只留前 6 条＋报剩余个数）"
+  );
+  assert(!capped.includes("#6"), "第 7 条被列进文案了：" + capped);
+  return true;
+});
 item("英文 locale 下 GpuPanel 走英文文案", () => {
   const markup = renderElement(injectedReact.createElement(internals.GpuPanel, { ...panelProps, t: makeT("en") }));
   includes(markup, enT.colKill, "英文表头");
   includes(markup, enT.kill, "英文结束按钮");
   return true;
+});
+
+// ------------------------------------------------ 状态点悬停说明（渲染侧）
+
+/**
+ * 状态点（控制面板左上角那个小圆点）的悬停说明断言：点必须带 title，
+ * title 里要点名卡号、指标词和当前值；红/黄/绿三档与无数据、取数失败、采样过期也各有说法。
+ * 只渲染 ControlBar：GpuPanel 不画状态点（selfcheck-layout.mjs 开头也记着这条）。
+ * 颜色类名一并钉住：加 title 不许改动原来的染色逻辑（含过期一律染黄）。
+ */
+function statusTipAssertions(render, label) {
+  const t = makeT("zh");
+  const barOf = (snap, extra) => render(internals.ControlBar, {
+    snapshot: snap,
+    prefs: { pollMs: 1000, paused: false, sort: "index", showProcesses: true, minimal: false },
+    failures: 0,
+    t,
+    setPrefs: () => {},
+    hostAlias: "",
+    hostAliases: [],
+    setHostAlias: () => {},
+    autoOpen: true,
+    setAutoOpen: () => {},
+    ...(extra || {})
+  });
+  const dotOf = (markup, toneName) => {
+    const tags = String(markup).match(/<span\b[^>]*class="[^"]*\bdsh-gpu-top-dot\b[^"]*"[^>]*>/g) || [];
+    assertEqual(tags.length, 1, label + "：状态点个数（顶栏应恰有一个 -dot）");
+    const cls = (/^<span\b[^>]*class="([^"]*)"/.exec(tags[0]) || ["", ""])[1];
+    assertEqual(cls, "dsh-gpu-top-dot dsh-gpu-top-dot-" + toneName, label + "：状态点颜色类名（" + toneName + " 那一档）");
+    const m = /title="([^"]*)"/.exec(tags[0]);
+    assert(m, label + "：状态点没有 title，鼠标悬停看不到原因");
+    return m[1];
+  };
+  // 1) 主夹具：#1 利用率 97%、温度 88℃ 越线 → 红点，且把卡号、指标词、当前值写全
+  let title = dotOf(barOf(snapshot), "bad");
+  assert(title.startsWith(t("tipBad")), label + "：越线时前缀不是「异常」：" + title);
+  for (const bit of ["#1", "97%", "88℃", t("util"), t("temp")]) includes(title, bit, label + "：越线说明缺 " + bit);
+  // 2) 只是接近阈值 → 黄点＋「注意」前缀；没越线的指标不该被列进来
+  const warmSnap = { ...snapshot, gpus: [{ ...snapshot.gpus[0], index: 5, memUsedMiB: 18000, memFreeMiB: 6564, utilPct: 70, tempC: 70 }] };
+  title = dotOf(barOf(warmSnap), "warn");
+  assert(title.startsWith(t("tipWarn")), label + "：接近阈值时前缀不是「注意」：" + title);
+  for (const bit of ["#5", "70%", "70℃"]) includes(title, bit, label + "：接近阈值的说明缺 " + bit);
+  assert(!title.includes(t("mem")), label + "：显存 73% 没越线也被写进说明：" + title);
+  // 3) 全绿 → 一句「全部指标正常」，不带前缀
+  const okSnap = { ...snapshot, gpus: [{ ...snapshot.gpus[2], index: 6, utilPct: 10, memUsedMiB: 1000, memFreeMiB: 23564, tempC: 40 }] };
+  assertEqual(dotOf(barOf(okSnap), "ok"), t("tipOk"), label + "：全绿的悬停说明");
+  // 4) 采样过期：点照旧染黄，说明里先说数据过期、再保留指标明细
+  title = dotOf(barOf({ ...snapshot, stale: true }), "warn");
+  assert(title.startsWith(t("staleSample")), label + "：过期快照的悬停说明没先说过期：" + title);
+  includes(title, "97%", label + "：过期快照把指标明细弄丢了");
+  // 5) 没有快照 → 灰点＋「还没有取到数据」
+  assertEqual(dotOf(barOf(null), "off"), t("tipNoData"), label + "：无快照的悬停说明");
+  // 6) 宿主报失败（带原因）与连续取数失败 → 红点＋说取数失败
+  assertEqual(dotOf(barOf(failedSnapshot), "bad"), t("failed", { reason: failedSnapshot.reason }), label + "：宿主报失败的悬停说明");
+  title = dotOf(barOf(snapshot, { failures: 3 }), "bad");
+  assert(title.startsWith(t("tipFetchFail")), label + "：连续取数失败没说取数失败：" + title);
+  return true;
+}
+
+item("状态点悬停说明（status-tip）：红黄绿与无数据、取数失败、过期各有原因（真实 React）", () => {
+  if (!reactImpl || !reactDomServer || typeof reactDomServer.renderToStaticMarkup !== "function") return SKIP;
+  return statusTipAssertions((Component, props) => reactDomServer.renderToStaticMarkup(reactImpl.createElement(Component, props)), "REAL");
+});
+item("状态点悬停说明（status-tip）：同上（MINI 自带渲染器）", () => {
+  return usingMiniReact
+    ? statusTipAssertions((Component, props) => miniRender(injectedReact.createElement(Component, props)), "MINI")
+    : SKIP;
 });
 
 // ---------------------------------------------------------------- 汇总
