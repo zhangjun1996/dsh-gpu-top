@@ -90,9 +90,13 @@ Polling stops when the panel is hidden. Local collection uses a 700 ms cache.
 - Process tables stay compact on wide cards: the process-name column absorbs the extra width, PID / VRAM / uptime headers sit right-aligned over their numbers, and process names can show up to 44 characters there.
 - The status dot carries a hover tooltip naming the offending cards, metrics and current values (e.g. "Over limit: #3 VRAM 23 / 23.99 GB (96%)"), following the interface language.
 
+### Card width cap (0.10.2)
+
+- Cards stop growing at 560px wide (still never wider than the panel). Wrapping rules are unchanged, so a very wide panel now shows several moderate-width cards side by side instead of one huge stretched card; the last row may leave blank space on the right (user's call on 2027-01-02, superseding the 0.8.1 "fill every row edge to edge" rule).
+
 ## Install (pick exactly one)
 
-Use `github:zhangjun1996/dsh-gpu-top#v0.10.1` in the plugin manager instead of a manual copy.
+Use `github:zhangjun1996/dsh-gpu-top#v0.10.2` in the plugin manager instead of a manual copy.
 Supported dsh versions: `>=0.2.2-rc.5 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0` (declared in `package.json` under `engines.dsh`, so an
 incompatible runtime skips the bundle instead of half-running it). The login gate on all four routes
 follows the runtime: on 0.2.x the plugin calls `connection.requestRejection(req)` itself to check
