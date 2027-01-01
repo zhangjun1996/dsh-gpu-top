@@ -1556,7 +1556,9 @@ item("自适应宽度静态反查（0.8.1＋bar-always）：flex 换行不留空
   includes(injectedCss, "." + SYS_NS + "-meterfill-na{", "缺 na 态样式");
   includes(injectedCss, "." + SYS_NS + "-sysmeta{", "缺 -sysmeta 样式（已开机 / 在线名单那一行）");
   // D3：外层必须弹性换行；repeat(auto-fill/fit 是空轨道根，源码与注入 CSS 里都 0 处
-  assert(new RegExp("\\." + SYS_NS + "-cards\\{display:flex;flex-wrap:wrap;gap:8px\\}").test(injectedCss), ".cards 不是 display:flex;flex-wrap:wrap;gap:8px");
+  // 同行卡顶部对齐（align-items:flex-start）也在这一条字面里锁住：flex 默认 stretch 会把同行矮卡（系统卡）
+  // 纵向拉成带进程表的高卡那样高，卡内下半截整块空白（无头实测留白 373.50px）。少了这个声明＝病又回来。
+  assert(new RegExp("\\." + SYS_NS + "-cards\\{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start\\}").test(injectedCss), ".cards 不是 display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start");
   assertEqual((src.match(/repeat\(auto-/g) || []).length, 0, "源码里还留着 repeat(auto-fill/fit（空轨道根，必须断掉）");
   assertEqual((injectedCss.match(/repeat\(auto-/g) || []).length, 0, "注入 CSS 里还留着 repeat(auto-fill/fit");
   const cq = containerBlock(injectedCss);
