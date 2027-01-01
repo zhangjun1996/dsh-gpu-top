@@ -84,9 +84,15 @@ Polling stops when the panel is hidden. Local collection uses a 700 ms cache.
 - CPU uses a 120 ms baseline on the first frame, then consecutive readings. Only GPU PIDs are queried: process details refresh on PID changes or every 5 seconds, logins every 10 seconds, GPU models and driver/CUDA versions every 60 seconds. Uptime and process ages advance between checks.
 - Failures mark old readings as stale. Retries back off through 1, 2, 4, 8, 15 and 30 seconds. If stdin closes or the first sample times out, a combined one-shot command can take over; persistent mode is probed again after about a minute. SSH authentication and host key checks remain in effect.
 
+### Display refinements (0.10.1)
+
+- Cards line up at the top of their row: shorter cards (CPU / memory) are no longer stretched to the height of a tall card with a process table, so no dead space is left inside them.
+- Process tables stay compact on wide cards: the process-name column absorbs the extra width, PID / VRAM / uptime headers sit right-aligned over their numbers, and process names can show up to 44 characters there.
+- The status dot carries a hover tooltip naming the offending cards, metrics and current values (e.g. "Over limit: #3 VRAM 23 / 23.99 GB (96%)"), following the interface language.
+
 ## Install (pick exactly one)
 
-Use `github:zhangjun1996/dsh-gpu-top#v0.10.0` in the plugin manager instead of a manual copy.
+Use `github:zhangjun1996/dsh-gpu-top#v0.10.1` in the plugin manager instead of a manual copy.
 Supported dsh versions: `>=0.2.2-rc.5 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0` (declared in `package.json` under `engines.dsh`, so an
 incompatible runtime skips the bundle instead of half-running it). The login gate on all four routes
 follows the runtime: on 0.2.x the plugin calls `connection.requestRejection(req)` itself to check
