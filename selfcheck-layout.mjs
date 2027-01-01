@@ -36,6 +36,14 @@
  *   或超宽面板里生效，只在六卡一行时改等于没改。
  *   另注：--window-size=1735,1010 在 headless=new 下视口实测 1727×932（窗口装饰占掉 8×78），断言按实测视口跑。
  *
+ *   2027-01-02 用户改判（gpu-cap_0102，实拍后定的「更均衡并排」口径）：卡片上限宽 560px——带进程表的卡不许
+ *   被 flex-grow 撑成 ~850px 那种超宽卡；换行规则（基宽 200 / 带表 320）不动；末行右侧允许留白——
+ *   0.8.1 那条「同一行的卡自动长满、不留整块空白」的定案当场作废。本文件据此两处跟进：
+ *   ① 新增 L9「无超宽卡」：宽档（1727×932）任何 -card 实测宽 ≤561（含 1px 容差）；
+ *   ② L4 的「宽卡」口径从「最宽 ≥600」降到「最宽 ≥440」——限宽生效后最宽带表卡只会 ≤560，
+ *     ≥600 的门槛永远取不到样本（断言会空咬），≥440 仍能取到真正的宽卡样本。
+ *     上面那句「（≥500 / ≥600）」按这个口径读作「≥500（进程名放宽档）/ ≥440（L4 宽卡样本门槛）」。
+ *
  * SKIP 策略（对齐 selfcheck-client.mjs）：解析不到真实 react / react-dom/server、
  * 没有全局 WebSocket/fetch、或找不到 Edge 可执行文件时，相关项标 SKIP 并以退出码 0 结束，
  * 绝不把没跑过的东西伪造成 PASS。L8 是注入 CSS 的字符串检查，不依赖浏览器，照旧会判。
@@ -857,11 +865,14 @@ async function main() {
     return true;
   });
 
-  item("L4 宽卡列紧凑（最宽≥600 带表卡：PID 格 ≤80、用户格 ≤110）", () => {
+  item("L4 宽卡列紧凑（最宽≥440 带表卡：PID 格 ≤80、用户格 ≤110）", () => {
     if (needBrowser() === SKIP) return SKIP;
     const card = widestProcs(wide);
     assert(card != null, "没有任何带进程表的卡");
-    assert(card.box.w >= 600, "最宽带表卡只有 " + fmt(card.box.w) + "px，宽卡档位不存在（.cards 弹性口径要查，断言没咬住）");
+    // 门槛 440（2027-01-02 起）：卡片限宽 560 之后，最宽的带表卡只会 ≤560，旧门槛 ≥600 永远取不到样本、
+    // 这条断言就成了空咬；440 既能保证拿到的还是真正的「宽卡」（短列会被撑开、表头会错位），
+    // 又不会因为限宽本身而失败。
+    assert(card.box.w >= 440, "最宽带表卡只有 " + fmt(card.box.w) + "px，宽卡档位不存在（.cards 弹性口径要查，断言没咬住）");
     const pid = cellAt(card, "pid");
     const user = cellAt(card, "user");
     assert(pid.td, "宽卡里取不到 PID 列首个格子");
@@ -927,6 +938,21 @@ async function main() {
     return true;
   });
 
+  item("L9 无超宽卡（宽档：任何 -card 实测宽 ≤561，含 1px 容差）", () => {
+    if (needBrowser() === SKIP) return SKIP;
+    // 2027-01-02 用户定案：卡片上限宽 560px，带进程表的卡不许被撑成 ~850px 超宽卡（末行右侧允许留白）。
+    // 这一条只按实测宽度判，不看 CSS 写法——真出现超宽卡才算红，所以 lib/client.js 没限宽时它必须红（改前反证）。
+    const sorted = wide.cards.slice().sort((a, b) => b.box.w - a.box.w);
+    const over = sorted.filter((c) => c.box.w > 561);
+    assert(
+      over.length === 0,
+      "超过 560px 上限（+1 容差）的卡有 " + over.length + " 张：" +
+        over.map((c) => (c.sys ? "系统卡" : c.hasProc ? "带表卡" : "精简卡") + " " + fmt(c.box.w)).join("；") +
+        "（宽档全部卡宽 " + sorted.map((c) => fmt(c.box.w)).join(" / ") + "）"
+    );
+    return true;
+  });
+
   console.log("== 5. 关键实测数字（宽档实测视口 " + (wide ? wide.innerWidth + "×" + wide.innerHeight : "未测") + "，Edge 启动参数 --window-size=" + VIEW_WIDE.w + "," + VIEW_WIDE.h + "） ==");
   if (!measurements) {
     console.log("  （实测未跑，无数字）");
@@ -938,6 +964,16 @@ async function main() {
         "  行顶 y=" + fmt(Math.min(...row.cards.map((c) => c.box.y))) + " 共 " + row.cards.length + " 张，最高卡高 " + fmt(rowMaxH) + "：" +
           row.cards.map((c) => (c.sys ? "系统卡" : c.procs ? "带表卡" : "精简卡") + " " + fmt(c.box.w) + "×" + fmt(c.box.h)).join(" | ")
       );
+      // 每行右侧留白：末行不再填满（限宽 560 后允许留白），这里把「本行最右卡缘」与「-body 内容右缘」都打出来。
+      // -body 的 box 含左右各 8 内边距，所以内容右缘 = body 右缘 − 8（CSS：-body{padding:6px 8px 10px}）。
+      if (wide.body) {
+        const rowRight = Math.max(...row.cards.map((c) => c.box.right));
+        const contentRight = wide.body.right - 8;
+        console.log(
+          "    本行左缘 " + fmt(Math.min(...row.cards.map((c) => c.box.x))) + "，最右卡缘 " + fmt(rowRight) +
+          "，-body 内容右缘 " + fmt(contentRight) + "（=body 右缘 " + fmt(wide.body.right) + " − 8 内边距），本行右侧留白 " + fmt(contentRight - rowRight)
+        );
+      }
     }
     for (const sys of wide.cards.filter((c) => c.sys)) {
       console.log("  系统卡末子元素「" + sys.lastChildCls + "」：卡高 " + fmt(sys.box.h) + "，卡底 " + fmt(sys.box.bottom) + "，末子元素底 " + fmt(sys.lastChild?.bottom) + "，尾部留白 " + fmt(sys.lastChild ? sys.box.bottom - sys.lastChild.bottom : null));
