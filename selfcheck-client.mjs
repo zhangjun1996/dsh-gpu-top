@@ -1563,10 +1563,20 @@ item("自适应宽度静态反查（0.8.1＋bar-always）：flex 换行不留空
   assertEqual((injectedCss.match(/repeat\(auto-/g) || []).length, 0, "注入 CSS 里还留着 repeat(auto-fill/fit");
   const cq = containerBlock(injectedCss);
   assert(cq != null, "没有 @container dshgp 规则（窄面板收 gap 6px 还在那）");
-  // A：卡基宽 200（433 面板两列成立 200×2＋8 ≤433）、可长满不超面板；带进程表的卡基宽 320
+  // A：卡基宽 200（433 面板两列成立 200×2＋8 ≤433）、长满有上限 560 且不越面板；带进程表的卡基宽 320
+  // （2027-01-02 定案只给卡加宽度上限，换行口径不动：.cards 仍 flex-wrap:wrap，基宽仍 200／带表 320，
+  //   所以「末行允许右侧留白」是限宽的结果，不是把换行改成单列的结果——下面 flex/基宽三条就是锁这一半的。）
   assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*flex:1 1 200px").test(injectedCss), "-card 缺 flex:1 1 200px（弹性基宽）");
   assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*min-width:200px").test(injectedCss), "-card 缺 min-width:200px（433 面板两列的下限）");
-  assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*max-width:100%").test(injectedCss), "-card 缺 max-width:100%（不许撑破面板）");
+  // 卡宽上限（2027-01-02 用户定案，「够宽时要更均衡地并排」）：字面锁 min(560px,100%)——560 是定案上限，
+  // 100% 是老兜底（窄面板里卡不许越出容器）。旧锁「max-width:100%」按定案同步改掉：那条只要求不越容器、
+  // 不限宽度，正是被改判的行为（实拍里带进程表的卡被摊成 ~850px 超宽卡，一行只并排两张）。
+  assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*max-width:min\\(560px,100%\\)").test(injectedCss), "-card 缺 max-width:min(560px,100%)（2027-01-02 定案：上限 560，窄面板由 100% 兜住）");
+  // 反查：-card 里 max-width 声明恰好一条，且必须逐字是定案写法（同一条规则里被自己覆盖、或回退成不带 560 的写法，都判红）
+  const cardDecl = (injectedCss.match(new RegExp("\\." + SYS_NS + "-card\\{([^}]*)\\}")) || [null, ""])[1];
+  const capDecls = String(cardDecl).split(";").filter((decl) => /^\s*max-width\s*:/.test(decl));
+  assertEqual(capDecls.length, 1, "-card 里 max-width 声明不止一条（限宽口径会被自己覆盖）：" + capDecls.map((d) => d.trim()).join(" / "));
+  assertEqual(String(capDecls[0] || "").trim(), "max-width:min(560px,100%)", "-card 的 max-width 不是定案写法 min(560px,100%)（560 上限或 100% 兜底被动过）");
   assert(new RegExp("\\." + SYS_NS + "-card\\{[^}]*container-type:inline-size").test(injectedCss), "-card 丢了 container-type:inline-size（卡自身容器查询的地基）");
   assert(new RegExp("\\." + SYS_NS + "-card-hasproc\\{flex:1 1 320px\\}").test(injectedCss), "缺带进程表卡的 -card-hasproc 基宽 320 规则");
   // B / D1：行模板列数按解析数＝该行实际子元素数（曲线行 4：标签/条/曲线/数值——bar-always 后条紧跟标签；
