@@ -1695,6 +1695,13 @@ function narrowUserColStaticAssertions(css, src) {
   assert(/\.dsh-gpu-top-name\{max-width:16ch\}/.test(cardQ), "窄卡里进程名上限没收紧到 16ch");
   assert(/\.dsh-gpu-top-num\{[^}]*white-space:nowrap/.test(css), "数值列没 nowrap（数字会折行）");
   assert(/\.dsh-gpu-top-table\{width:100%/.test(css), "进程表没铺满宽度（width:100%）");
+  // 宽卡进程表紧凑（两条字面锁＋宽卡档进程名上限）：少任何一条，宽卡就会重新出现「数值表头与右对齐数字错位」
+  // 或「六列均摊、短列被撑开」——无头实测改前：PID 列 289.34px、用户列 324.61px，表头↔数字错位 263.28px。
+  includes(css, ".dsh-gpu-top-table th.dsh-gpu-top-num{text-align:right}", "数值列表头没右对齐（缺 th." + SYS_NS + "-num{text-align:right} 这条字面）");
+  includes(css, ".dsh-gpu-top-table th.dsh-gpu-top-col-name{width:100%}", "进程名列没吸余量（缺 th." + SYS_NS + "-col-name{width:100%} 这条字面）");
+  const wideNameQ = atBlock(css, "@container (min-width: 500px)");
+  assert(wideNameQ != null, "缺宽卡进程名容器查询（@container (min-width: 500px)，写在 ≤360 之后、面板级 560 之前）");
+  includes(wideNameQ, "." + SYS_NS + "-name{max-width:44ch}", "宽卡里进程名上限不是 44ch（宽卡有富余宽度，22ch 截得太短）");
   // 进程名仍在（只是缩短），不许把进程名列藏掉
   assert(!new RegExp("\\.dsh-gpu-top-name\\{[^}]*display\\s*:\\s*none").test(css), "进程名被 display:none 了");
   return true;
@@ -2121,6 +2128,21 @@ function tableShapeAssertions(render, label) {
   assertEqual(confirmSpans.join(","), "6", label + "：确认条 colSpan 应等于表头列数");
   // 时长列带标记类（表头一格＋普通行格子一格）；藏列靠它
   assertEqual(countOf(markup, SYS_NS + "-col-time"), 2, label + "：-col-time 标记个数（表头＋普通行时长格应为 2）");
+  // 表头类名（宽卡紧凑的 DOM 侧）：必须按 <th> 切片计数——普通行里 td 也挂着 3 个 -num，按整串计数会误判。
+  const thTags = String(markup).match(/<th\b[^>]*>[\s\S]*?<\/th>/g) || [];
+  assertEqual(thTags.length, 6, label + "：表头元素个数（六列各一）");
+  const clsOf = (th) => {
+    const m = /^<th\b[^>]*class="([^"]*)"/.exec(th);
+    return m ? m[1] : "";
+  };
+  assertEqual(thTags.filter((th) => clsOf(th).split(" ").indexOf(SYS_NS + "-num") >= 0).length, 3, label + "：数值列表头 -num 个数（PID / 显存 / 运行时长应恰 3 个）");
+  assertEqual(clsOf(thTags[0]), SYS_NS + "-num", label + "：PID 表头类名");
+  assertEqual(clsOf(thTags[2]), SYS_NS + "-num", label + "：显存表头类名");
+  assertEqual(clsOf(thTags[3]), SYS_NS + "-col-name", label + "：进程名表头类名应恰为 -col-name（吸余量列，别多挂类）");
+  assertEqual(clsOf(thTags[4]), SYS_NS + "-num " + SYS_NS + "-col-time", label + "：运行时长表头类名（-num 与 -col-time 两个都得在）");
+  // 老约束反查：「用户」表头只带 -col-user（这一列任何档位都不许藏）；末列「结束」表头不带 -num（sticky 常驻只按 :last-child 走）
+  assertEqual(clsOf(thTags[1]), SYS_NS + "-col-user", label + "：用户表头类名变了（-col-user 是唯一标记，不许顺带挂上对齐类）");
+  assert(clsOf(thTags[5]).indexOf(SYS_NS + "-num") < 0, label + "：结束列表头挂了 -num（末列常驻规则按 :last-child 走，别加类）");
   // 时长文本在行 title 里（CSS 藏列后悬停可见）
   assert(new RegExp("<tr\\b[^>]*title=\"[^\"]*" + t("colUptime")).test(markup), label + "：进程行 title 里没有时长段");
   return true;
